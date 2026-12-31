@@ -147,6 +147,7 @@ plist_struct! {
 plist_struct! {
     pub struct Display {
         pub edid: Option<PlistByteArray>,
+        #[serde(default)]
         pub features: DisplayFeature,
         #[serde(rename = "maxFPS")]
         pub max_fps: Option<u32>,
@@ -221,6 +222,38 @@ impl Display {
 mod display_tests {
     use super::*;
     use catplay_plist::{Dictionary, Value, from_bytes, to_writer_binary};
+
+    #[test]
+    fn hid_identifiers_can_be_absent_or_wider_than_usb_product_ids() {
+        let mut fields = Dictionary::from_iter([
+            ("displayUUID", Value::from("main")),
+            ("uuid", Value::from("knob")),
+            ("name", Value::from("Control")),
+            ("hidDescriptor", Value::Data(vec![0x05, 0x01])),
+        ]);
+        let mut bytes = Vec::new();
+        to_writer_binary(&mut bytes, &fields).unwrap();
+        let device: HidDevice = from_bytes(&bytes).unwrap();
+        assert_eq!(device.hid_country_code, None);
+        assert_eq!(device.hid_vendor_id, None);
+        assert_eq!(device.hid_product_id, None);
+        assert_eq!(device.display_uuid, "main");
+
+        fields.insert("hidProductID".into(), Value::from(0x1234_5678u64));
+        fields.insert("hidVendorID".into(), Value::from(0x1234u64));
+        fields.insert("hidCountryCode".into(), Value::from(9u64));
+        bytes.clear();
+        to_writer_binary(&mut bytes, &fields).unwrap();
+        let device: HidDevice = from_bytes(&bytes).unwrap();
+        assert_eq!(device.hid_country_code, Some(9));
+        assert_eq!(device.hid_vendor_id, Some(0x1234));
+        assert_eq!(device.hid_product_id, Some(0x1234_5678));
+
+        fields.remove("hidDescriptor");
+        bytes.clear();
+        to_writer_binary(&mut bytes, &fields).unwrap();
+        assert!(from_bytes::<HidDevice>(&bytes).is_err());
+    }
 
     #[test]
     fn info_accepts_an_omitted_manufacturer() {
@@ -386,12 +419,12 @@ plist_struct! {
     pub struct HidDevice {
         #[serde(rename = "displayUUID")]
         pub display_uuid: String,
-        pub hid_country_code: u16,
+        pub hid_country_code: Option<u16>,
         pub hid_descriptor: PlistByteArray,
         #[serde(rename = "hidProductID")]
-        pub hid_product_id: u16,
+        pub hid_product_id: Option<u32>,
         #[serde(rename = "hidVendorID")]
-        pub hid_vendor_id: u16,
+        pub hid_vendor_id: Option<u16>,
         pub name: String,
         pub uuid: String,
     }
