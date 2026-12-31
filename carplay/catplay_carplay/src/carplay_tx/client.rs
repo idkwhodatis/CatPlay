@@ -16,6 +16,34 @@ use catplay_plist::pretty_plist_value_with_limit;
 use log::{debug, warn};
 use uuid::Uuid;
 
+// Diagnostic builds only. Keep pairing traffic, requests and arbitrary headers out of the log.
+#[cfg(feature = "setup-diagnostics")]
+fn log_initial_setup(resp: &crate::rtsp_frame::RtspResponse) {
+    use std::fmt::Write;
+
+    const LIMIT: usize = 16 * 1024;
+    const CHUNK: usize = 512;
+    let len = resp.payload.len();
+    let body = &resp.payload[..len.min(LIMIT)];
+    log::info!(
+        "SETUP_RX status={} cseq={:?} type={:?} bytes={} captured={} truncated={}",
+        resp.status.as_code(),
+        resp.cseq,
+        resp.get_header(&HttpHeader::ContentType),
+        len,
+        body.len(),
+        len > LIMIT,
+    );
+    // One line per chunk to stay below Android's per-entry limit.
+    for (index, chunk) in body.chunks(CHUNK).enumerate() {
+        let mut hex = String::with_capacity(chunk.len() * 2);
+        for byte in chunk {
+            write!(&mut hex, "{byte:02x}").expect("writing to String");
+        }
+        log::info!("SETUP_RX cseq={:?} offset={} hex={hex}", resp.cseq, index * CHUNK);
+    }
+}
+
 #[derive(Clone)]
 pub struct AirPlayRtspClient {
     rtsp: RtspQueue,
@@ -46,9 +74,10 @@ impl AirPlayRtspClient {
     pub async fn initial_setup(&self, req: InitialSetup) -> RtspResult<InitialSetupResponse> {
         let mut req = RtspRequest::with_plist(RtspMethod::Setup, "/setup", req)?;
         req.set_header(HttpHeader::UserAgent, AIRPLAY_TX_SDK_USER_AGENT);
-        let resp = self.rtsp.request_timeout(req, self.timeout).await?.ok_payload()?;
-
-        Ok(resp)
+        let resp = self.rtsp.request_timeout(req, self.timeout).await?;
+        #[cfg(feature = "setup-diagnostics")]
+        log_initial_setup(&resp);
+        resp.ok_payload()
     }
 
     pub async fn setup(&self, req: Setup) -> RtspResult<SetupResponse> {

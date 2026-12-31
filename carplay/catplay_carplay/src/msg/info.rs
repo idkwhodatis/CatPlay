@@ -52,6 +52,7 @@ plist_struct! {
         pub limited_ui_elements: Vec<LimitedUIElement>,
         #[serde(rename = "limitedUI", default)]
         pub limited_ui: FlexBool,
+        #[serde(default)]
         pub manufacturer: String,
         pub model: String,
         pub modes: ChangeModes,
@@ -220,6 +221,28 @@ impl Display {
 mod display_tests {
     use super::*;
     use catplay_plist::{Dictionary, Value, from_bytes, to_writer_binary};
+
+    #[test]
+    fn info_accepts_an_omitted_manufacturer() {
+        let info = InfoMessageResponse {
+            manufacturer: "Example".into(),
+            ..Default::default()
+        };
+        let mut bytes = Vec::new();
+        to_writer_binary(&mut bytes, &info).unwrap();
+        assert_eq!(from_bytes::<InfoMessageResponse>(&bytes).unwrap().manufacturer, "Example");
+
+        let mut fields: Dictionary = from_bytes(&bytes).unwrap();
+        assert!(fields.remove("manufacturer").is_some());
+        bytes.clear();
+        to_writer_binary(&mut bytes, &fields).unwrap();
+        assert!(from_bytes::<InfoMessageResponse>(&bytes).unwrap().manufacturer.is_empty());
+
+        assert!(fields.remove("deviceID").is_some());
+        bytes.clear();
+        to_writer_binary(&mut bytes, &fields).unwrap();
+        assert!(from_bytes::<InfoMessageResponse>(&bytes).is_err());
+    }
 
     #[test]
     fn alt_display_round_trips_without_losing_keys() {
