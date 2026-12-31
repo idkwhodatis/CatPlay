@@ -47,6 +47,10 @@ impl MediaPll {
             return local_ns + self.offset_ns;
         }
 
+        self.local_to_remote_with_pll(local_ns)
+    }
+
+    fn local_to_remote_with_pll(&self, local_ns: i128) -> i128 {
         let offset = self.offset_ns;
         let phase = self.phase_adjust_ns;
 
@@ -198,12 +202,26 @@ mod tests {
         let t1 = 0i128;
         let t2 = 1_000_000_000i128; // 1 s later
 
-        let remote1 = pll.local_to_remote(t1);
-        let remote2 = pll.local_to_remote(t2);
+        let remote1 = pll.local_to_remote_with_pll(t1);
+        let remote2 = pll.local_to_remote_with_pll(t2);
 
         let drift = remote2 - remote1 - (t2 - t1);
         assert_eq!(drift, 1_000, "drift mismatch: got {} ns", drift);
     }
+
+    #[test]
+    fn test_configured_clock_mapping() {
+        let mut pll = MediaPll::new(0, 123_000);
+        pll.phase_adjust_ns = 500;
+        pll.freq_offset_ns_per_s = 1_000;
+
+        let local = 1_000_000_000;
+        let correction = if MediaPll::DISABLE_PLL { 0 } else { 1_500 };
+        let remote = local + 123_000 + correction;
+        assert_eq!(pll.local_to_remote(local), remote);
+        assert_eq!(pll.remote_to_local(remote), local);
+    }
+
     #[test]
     fn test_round_trip_after_time_passes() {
         let mut pll = MediaPll::new(0, 0);
