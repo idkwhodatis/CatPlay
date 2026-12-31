@@ -211,6 +211,13 @@ impl Default for AirPlayTransmitterBootstrapStreams {
     }
 }
 
+// SETUP advertises the optional UDP endpoint separately from the RTSP socket.
+// Sending keep-alives to the RTSP port can cause an ICMP error to end the session.
+fn keep_alive_target(mut peer: SocketAddr, port: Option<u16>) -> Option<SocketAddr> {
+    peer.set_port(port.filter(|&p| p != 0)?);
+    Some(peer)
+}
+
 impl AirPlayTransmitterBootstrapSession {
     const TCP_CONN_TIMEOUT_RTSP: Duration = Duration::from_millis(2000);
     const TCP_CONN_TIMEOUT_EVENTS: Duration = Duration::from_millis(2000);
@@ -467,17 +474,24 @@ impl AirPlayTransmitterBootstrapSession {
         // .await
         // .map_err(|e| RtspError::Code(format!("event port was not listening at time of setup ({})", e)))?;
 
-        let mut keep_alive_ip = peer_ip;
-        if let Some(keep_alive_port) = resp.keep_alive_port {
-            keep_alive_ip.set_port(keep_alive_port);
-        }
-
-        let keep_alive = UdpHelper::connect(keep_alive_ip, KeepAliveClient::new())
-            .map_err(AirPlayTransmitterBootstrapError::FailedToBind)?
-            .0;
+        let target = keep_alive_target(peer_ip, resp.keep_alive_port);
+        info!(
+            "AirPlay SETUP keepAlivePort={:?}, UDP keep-alive enabled={}",
+            resp.keep_alive_port,
+            target.is_some()
+        );
+        let keep_alive = if let Some(addr) = target {
+            Some(
+                UdpHelper::connect(addr, KeepAliveClient::new())
+                    .map_err(AirPlayTransmitterBootstrapError::FailedToBind)?
+                    .0,
+            )
+        } else {
+            None
+        };
 
         streams.events.replace(events);
-        streams.keep_alive.replace(keep_alive);
+        streams.keep_alive = keep_alive;
         streams.timing.replace(timing_server.0);
         streams.cmd_drain.replace(cmd_drain);
         streams.media_clock.replace(media_clock);
@@ -590,3 +604,24 @@ impl Drop for AirPlayTransmitterBootstrapSession {
 }
 
 impl RtspTransmitterCallback for AirPlayTransmitterBootstrapSession {}
+
+#[cfg(test)]
+mod tests {
+    use super::keep_alive_target;
+    use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
+
+    #[test]
+    fn missing_or_zero_keep_alive_port_never_uses_the_rtsp_port() {
+        let rtsp = SocketAddr::from(([127, 0, 0, 1], 5000));
+        assert_eq!(keep_alive_target(rtsp, None), None);
+        assert_eq!(keep_alive_target(rtsp, Some(0)), None);
+        assert_eq!(keep_alive_target(rtsp, Some(5000)), Some(rtsp));
+    }
+
+    #[test]
+    fn advertised_keep_alive_port_preserves_the_peer_scope() {
+        let peer = SocketAddrV6::new(Ipv6Addr::LOCALHOST, 5000, 0, 7);
+        let expected = SocketAddrV6::new(Ipv6Addr::LOCALHOST, 7210, 0, 7);
+        assert_eq!(keep_alive_target(peer.into(), Some(7210)), Some(expected.into()));
+    }
+}

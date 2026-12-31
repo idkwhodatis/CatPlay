@@ -363,7 +363,11 @@ impl AirPlayTransmitterImpl {
         match self.streams.client.as_ref().unwrap().feedback_payload().await {
             Ok(Some(payload)) => self.handle_feedback_payload(payload),
             Ok(None) => trace!("Received /feedback without payload"),
-            Err(err) => warn!("Failed to fetch /feedback payload: {err:?}"),
+            Err(err) => warn!(
+                "RTSP /feedback failed after {} ms (UDP keep-alive enabled={}): {err:?}",
+                now.elapsed().as_millis(),
+                self.streams.keep_alive.is_some()
+            ),
         }
 
         Ok(())
