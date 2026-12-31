@@ -171,6 +171,7 @@ plist_struct! {
         pub stream_type: StreamType,
         #[serde(
             rename = "streamConnectionID",
+            default,
             with = "u64_as_i64"
         )]
         pub stream_connection_id: u64,

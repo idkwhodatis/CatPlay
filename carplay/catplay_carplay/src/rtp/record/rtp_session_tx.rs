@@ -1,4 +1,4 @@
-use std::{net::SocketAddr, num::NonZero};
+use std::{net::SocketAddr, num::NonZero, time::{Duration, Instant}};
 
 use catplay_tokio::{UdpSession, UdpSocketPeer};
 use catplay_util::{EventSleeper, notify::Notify};
@@ -18,6 +18,8 @@ use crate::{
 #[derive(EventSleeper)]
 pub struct RtpSessionTx<E: AudioEncoder> {
     recorder: Option<RtpRecorder<E>>,
+    sent: u64,
+    last_report: Instant,
     #[sleep]
     recorder_notify: Notify,
     recorder_sink: Option<AudioRecorderBox<E::Sample>>,
@@ -69,6 +71,8 @@ impl<E: AudioEncoder> RtpSessionTx<E> {
 
         Ok(Self {
             recorder: Some(recorder),
+            sent: 0,
+            last_report: Instant::now(),
             recorder_notify: encoder_wakeup,
             recorder_sink: Some(recoder),
         })
@@ -84,19 +88,33 @@ impl<E: AudioEncoder> RtpSessionTx<E> {
         if let Some(recorder) = self.recorder.as_mut()
             && let Some(peer) = peer
         {
-            let ret = recorder.drain(move |batch| {
+            let mut sent = 0;
+            let ret = recorder.drain(|batch| {
                 let packets_prepared = batch.len();
                 if packets_prepared == 0 {
                     return;
                 }
 
                 match peer.send_multiple(batch) {
-                    Ok(n) if n < packets_prepared => warn!("Lost some outgoing RTP packets from batch: sent {n}/{packets_prepared}"),
+                    Ok(n) => {
+                        sent += n as u64;
+                        if n < packets_prepared {
+                            warn!("Lost some outgoing RTP packets from batch: sent {n}/{packets_prepared}");
+                        } else {
+                            trace!("Sent {n} RTP packets");
+                        }
+                    }
                     Err(err) => warn!("Lost outgoing RTP packets due to UDP error: {err}"),
-                    _ => trace!("Sent {packets_prepared} RTP packets"),
                 }
             });
 
+            self.sent += sent;
+            let elapsed = self.last_report.elapsed();
+            if elapsed >= Duration::from_secs(5) {
+                log::info!("Audio RTP output packets={} elapsed_ms={}", self.sent, elapsed.as_millis());
+                self.sent = 0;
+                self.last_report = Instant::now();
+            }
             if let Err(err) = ret {
                 warn!("RTP recorder crash: {err:?}");
                 return Err(RtspError::DisconnectNow);

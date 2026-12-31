@@ -340,8 +340,8 @@ impl AirPlayTransmitterImpl {
         Ok(guard)
     }
 
-    fn handle_feedback_payload(&mut self, payload: FeedbackPayload) {
-        warn!("Stream feedback: {payload:?}");
+    fn handle_feedback_payload(&mut self, payload: FeedbackPayload, rtt: Duration) {
+        info!("Receiver stream feedback rtt_ms={} streams={:?}", rtt.as_millis(), payload.streams);
     }
 
     async fn send_feedback(&mut self) -> Result<(), AirPlayTransmitterSessionError> {
@@ -360,7 +360,7 @@ impl AirPlayTransmitterImpl {
         debug!("Sending /feedback");
 
         match self.streams.client.as_ref().unwrap().feedback_payload().await {
-            Ok(Some(payload)) => self.handle_feedback_payload(payload),
+            Ok(Some(payload)) => self.handle_feedback_payload(payload, now.elapsed()),
             Ok(None) => trace!("Received /feedback without payload"),
             Err(err) => warn!(
                 "RTSP /feedback failed after {} ms (UDP keep-alive enabled={}): {err:?}",
