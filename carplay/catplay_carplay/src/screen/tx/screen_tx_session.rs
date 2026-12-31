@@ -12,11 +12,22 @@ use log::{debug, warn};
 
 use crate::{
     cipher::AirPlayStreamEncryption,
-    clock::MediaClockBox,
+    clock::{MediaClock, MediaClockBox},
     rtsp_frame::{RtspError, RtspResult},
     screen::{ScreenFrame, ScreenFrameCodec, ScreenSenderStats, tx::screen_tx_proxy::ScreenTransmitProxy},
     video::{AvccConfigExtended, EncodedVideoFrame, Pts},
 };
+
+// A failed codec conversion leaves an empty payload. Sending it would mark
+// the next frame as decodable even though the receiver has no configuration.
+fn video_config(config: &AvccConfigExtended, pts: Instant, clock: &dyn MediaClock) -> RtspResult<ScreenFrame> {
+    let frame = ScreenFrame::config(config, pts, clock);
+    if frame.data.is_empty() {
+        let codec = if config.hevc { "HEVC" } else { "H.264" };
+        return Err(RtspError::UnexpectedState(format!("Could not serialize {codec} video configuration")));
+    }
+    Ok(frame)
+}
 
 pub enum ScreenTransmitOp {
     Configure(AvccConfigExtended, Pts),
@@ -176,9 +187,10 @@ impl TcpSession for ScreenTransmitSession {
             match elem {
                 ScreenTransmitOp::Configure(config, pts) => {
                     debug!("Writing AVCC config now");
+                    let frame = video_config(&config, pts.0, self.clock.as_ref())?;
+                    sink.write(frame)?;
                     self.nal_size_len = config.avcc.nal_size_len;
                     self.opening_frame = true;
-                    sink.write(ScreenFrame::config(&config, pts.0, self.clock.as_ref()))?;
                 }
                 ScreenTransmitOp::Frame(frame) => {
                     warn!("Flushing video frame pts={:?} keyframe={}", frame.pts, frame.is_known_keyframe());
@@ -243,5 +255,34 @@ impl AsyncShutdown for ScreenTransmitSession {
 impl Drop for ScreenTransmitSession {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{clock::MediaClockSession, video::AvccConfig};
+
+    #[test]
+    fn reject_empty_video_config_before_writing_to_screen() {
+        let clock = MediaClockSession::new();
+        let mut config = AvccConfigExtended {
+            hevc: false,
+            avcc: AvccConfig {
+                nal_size_len: 4,
+                sps_pps: vec![0, 0, 1, 0x67],
+            },
+            video_latency: Duration::ZERO,
+            width: 1920,
+            height: 720,
+            respect_timestamps: false,
+            view: None,
+        };
+        assert!(matches!(
+            video_config(&config, Instant::now(), &clock),
+            Err(RtspError::UnexpectedState(_))
+        ));
+        config.avcc.sps_pps = vec![0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x1e, 0x89, 0x8b, 0, 0, 1, 0x68, 0xce];
+        assert!(video_config(&config, Instant::now(), &clock).is_ok());
     }
 }
