@@ -241,8 +241,7 @@ impl AirPlayTransmitterImpl {
             self.streams.cipher,
             &mut desc,
             player_pair,
-        )
-        .unwrap();
+        )?;
         let setup = Setup::new(&[desc.into()]);
 
         let guard = Self::create_guard(stream_type, stream_type, self.teardown_queue_tx.clone());
