@@ -12,6 +12,13 @@ pub trait TcpSink<S: TcpSession>: Send + Sync {
     // Check if the socket hasn't entered unwritable status due to high TCP backlog.
     fn is_writable(&self) -> bool;
 
+    /// Absolute end offset of the serialized byte queue, including bytes
+    /// already accepted by the local socket. Available only in diagnostic
+    /// sessions; not an acknowledgment from the peer.
+    fn write_position(&self) -> Option<u64> {
+        None
+    }
+
     /// Write a new object into sink.
     ///
     /// The object is guaranteed to be serialized into bytes within current context, with current state of the decoder.
@@ -36,7 +43,11 @@ impl<'a, S: TcpSession> TcpSinkBuffer<'a, S> {
         Self { composites, codec }
     }
 
-    pub(crate) fn flush_queue(stream: &OwnedWriteHalf, composites: &mut BytesMutQueue) -> io::Result<()> {
+    pub(crate) fn with_kernel_written_total(self, kernel_written_total: Option<u64>) -> TcpSinkWithPosition<'a, S> {
+        TcpSinkWithPosition { inner: self, kernel_written_total }
+    }
+
+    pub(crate) fn flush_queue(stream: &OwnedWriteHalf, composites: &mut BytesMutQueue, written_total: &mut u64) -> io::Result<()> {
         while !composites.is_empty() {
             let result = if composites.len() == 1 {
                 match composites.first() {
@@ -48,7 +59,10 @@ impl<'a, S: TcpSession> TcpSinkBuffer<'a, S> {
             };
 
             match result {
-                Ok(n) if n > 0 => composites.drain_written(n),
+                Ok(n) if n > 0 => {
+                    *written_total = written_total.saturating_add(n as u64);
+                    composites.drain_written(n);
+                }
                 Ok(_) => break,
                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) => return Err(e),
@@ -81,6 +95,40 @@ impl<'a, S: TcpSession> TcpSink<S> for TcpSinkBuffer<'a, S> {
     {
         self.codec.encode_composite(item, &mut |b| self.composites.push(b))?;
         Ok(())
+    }
+}
+
+
+/// Internal helper wrapper keeps TcpSinkBuffer's existing public layout and
+/// constructor intact for callers that do not use diagnostics.
+pub(crate) struct TcpSinkWithPosition<'a, S: TcpSession> {
+    inner: TcpSinkBuffer<'a, S>,
+    kernel_written_total: Option<u64>,
+}
+
+impl<S: TcpSession> TcpSink<S> for TcpSinkWithPosition<'_, S> {
+    fn codec_mut(&mut self) -> &mut S::Codec {
+        self.inner.codec_mut()
+    }
+
+    fn is_writable(&self) -> bool {
+        self.inner.is_writable()
+    }
+
+    fn write_position(&self) -> Option<u64> {
+        self.kernel_written_total.map(|total| total.saturating_add(self.inner.composites.queued_bytes() as u64))
+    }
+
+    fn write(&mut self, item: CItem<S::Codec>) -> Result<(), S::Error> {
+        self.inner.write(item)
+    }
+
+    fn write_composite(&mut self, item: CItem<S::Codec>) -> Result<(), S::Error>
+    where
+        S::Codec: EncoderComposite<CItem<S::Codec>>,
+        S::Error: From<<S::Codec as EncoderComposite<CItem<S::Codec>>>::Error>,
+    {
+        self.inner.write_composite(item)
     }
 }
 
@@ -265,4 +313,50 @@ mod tests {
 
         assert!(queue.is_empty());
     }
+
+    #[test]
+    fn wire_position_is_absolute_across_partial_writes_and_composites() {
+        let mut queue = mixed_write_and_composite_queue();
+        let mut codec = TestCodec;
+        {
+            let sink = TcpSinkBuffer::<TestSession>::new(&mut queue, &mut codec);
+            // Ordinary sessions do not expose a diagnostic byte position.
+            assert_eq!(sink.write_position(), None);
+        }
+        queue.drain_written(6);
+        let mut sink = TcpSinkBuffer::<TestSession>::new(&mut queue, &mut codec).with_kernel_written_total(Some(6));
+        assert_eq!(sink.write_position(), Some(9));
+        sink.write_composite(vec![0xaa, 0xbb, 0xcc, 0xdd]).unwrap();
+        assert_eq!(sink.write_position(), Some(13));
+    }
+
+    #[tokio::test]
+    async fn flush_counts_bytes_accepted_by_the_actual_tcp_socket() {
+        use tokio::{io::AsyncReadExt, net::{TcpListener, TcpStream}};
+        use std::time::Duration;
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let (client, server) = tokio::join!(TcpStream::connect(listener.local_addr().unwrap()), listener.accept());
+        let (_, write) = client.unwrap().into_split();
+        let (mut peer, _) = server.unwrap();
+        let mut queue = mixed_write_and_composite_queue();
+        let expected = collect_iovecs(&mut queue);
+        let mut written = 0;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !queue.is_empty() {
+                write.writable().await.unwrap();
+                TcpSinkBuffer::<TestSession>::flush_queue(&write, &mut queue, &mut written).unwrap();
+            }
+            let mut received = vec![0u8; expected.len()];
+            peer.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, expected);
+        }).await.unwrap();
+        assert_eq!(written, expected.len() as u64);
+        assert_eq!(queue.queued_bytes(), 0);
+        // A kernel query is diagnostic-only and may be unsupported or restricted.
+        if let Some(info) = super::super::tcp_diagnostics::read_tcp_info(&write) {
+            assert_eq!(info.rtt_us.is_some(), info.returned_len >= 72);
+        }
+    }
+
 }

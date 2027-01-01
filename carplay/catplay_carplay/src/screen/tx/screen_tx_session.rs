@@ -6,9 +6,9 @@ use std::{
 };
 
 use async_trait::async_trait;
-use catplay_tokio::{CItem, TcpSession, TcpSink};
+use catplay_tokio::{CItem, TcpSession, TcpSink, TcpWriteDiagnostics};
 use catplay_util::{AsyncShutdown, EventSleeper, EventToken, deadline, event_select, notify::Notify};
-use log::{debug, warn};
+use log::{debug, info, trace, warn};
 
 use crate::{
     cipher::AirPlayStreamEncryption,
@@ -49,6 +49,70 @@ impl ScreenTransmitOp {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct FrameStamp {
+    sequence: u64,
+    wire_pts: u64,
+    local_pts: Instant,
+    wire_bytes: Option<u64>,
+    keyframe: bool,
+    opening: bool,
+}
+
+/// Frame markers carry only timestamps and serialized byte offsets. A full
+/// frame is kernel-accepted only when TCP writes have crossed its end offset.
+#[derive(Default)]
+struct ScreenWriteProgress {
+    serialized_frames: u64,
+    serialized_video_wire_bytes: u64,
+    serialized_config_pts: Option<u64>,
+    last_serialized: Option<FrameStamp>,
+    last_kernel_frame: Option<FrameStamp>,
+    last_kernel_opening: Option<FrameStamp>,
+    markers: VecDeque<(u64, FrameStamp)>,
+    evicted_markers: u64,
+}
+
+impl ScreenWriteProgress {
+    // Bounded independently of the video queue. At the normal sample
+    // cadence this exceeds the number of frames in an interval.
+    const MAX_MARKERS: usize = 512;
+
+    fn serialized(&mut self, start_offset: Option<u64>, end_offset: Option<u64>, wire_pts: u64, local_pts: Instant, keyframe: bool, opening: bool) {
+        self.serialized_frames += 1;
+        let wire_bytes = end_offset.zip(start_offset).and_then(|(end, start)| end.checked_sub(start));
+        self.serialized_video_wire_bytes += wire_bytes.unwrap_or(0);
+        let frame = FrameStamp { sequence: self.serialized_frames, wire_pts, local_pts, wire_bytes, keyframe, opening };
+        self.last_serialized = Some(frame);
+        if let Some(offset) = end_offset {
+            if self.markers.len() == Self::MAX_MARKERS {
+                self.markers.pop_front();
+                self.evicted_markers += 1;
+            }
+            self.markers.push_back((offset, frame));
+        }
+    }
+
+    fn observe_kernel_written(&mut self, written: u64) {
+        while self.markers.front().is_some_and(|(end, _)| *end <= written) {
+            let (_, frame) = self.markers.pop_front().expect("marker checked above");
+            self.last_kernel_frame = Some(frame);
+            if frame.opening {
+                self.last_kernel_opening = Some(frame);
+            }
+        }
+    }
+}
+
+fn pts_lead_ms(pts: Instant, now: Instant) -> i64 {
+    let millis = |duration: Duration| i64::try_from(duration.as_millis()).unwrap_or(i64::MAX);
+    if pts >= now {
+        millis(pts.duration_since(now))
+    } else {
+        -millis(now.duration_since(pts))
+    }
+}
+
 pub struct ScreenTransmitSession {
     closed: Arc<Mutex<bool>>,
 
@@ -72,6 +136,7 @@ pub struct ScreenTransmitSession {
 
     notify_frame_added: Notify,
     notify_frame_consumed: Notify,
+    write_progress: ScreenWriteProgress,
 }
 
 impl ScreenTransmitSession {
@@ -120,6 +185,7 @@ impl ScreenTransmitSession {
             pending_ops,
             notify_frame_added,
             notify_frame_consumed,
+            write_progress: ScreenWriteProgress::default(),
         };
         (me, proxy)
     }
@@ -188,20 +254,28 @@ impl TcpSession for ScreenTransmitSession {
                 ScreenTransmitOp::Configure(config, pts) => {
                     debug!("Writing AVCC config now");
                     let frame = video_config(&config, pts.0, self.clock.as_ref())?;
+                    let wire_pts = frame.header.params[0].as_u64();
                     sink.write(frame)?;
+                    self.write_progress.serialized_config_pts = Some(wire_pts);
                     self.nal_size_len = config.avcc.nal_size_len;
                     self.opening_frame = true;
                 }
                 ScreenTransmitOp::Frame(frame) => {
-                    warn!("Flushing video frame pts={:?} keyframe={}", frame.pts, frame.is_known_keyframe());
+                    trace!("Serializing video frame pts={:?} keyframe={}", frame.pts, frame.is_known_keyframe());
+                    let local_pts = frame.pts.0;
+                    let keyframe = frame.is_known_keyframe();
                     let mut screen_frame = ScreenFrame::video_proxied(frame, self.nal_size_len, self.clock.as_ref())
                         .map_err(|e| RtspError::UnexpectedState(format!("unexpected failure during NAL serialization: {e:?}")))?;
-                    if std::mem::take(&mut self.opening_frame) {
+                    let opening = std::mem::take(&mut self.opening_frame);
+                    if opening {
                         screen_frame.mark_opening_frame();
                     }
                     self.frames_since_keepalive += 1;
                     self.bytes_since_keepalive += screen_frame.data.len() as u64;
+                    let wire_pts = screen_frame.header.params[0].as_u64();
+                    let start_offset = sink.write_position();
                     sink.write_composite(screen_frame)?;
+                    self.write_progress.serialized(start_offset, sink.write_position(), wire_pts, local_pts, keyframe, opening);
                     self.notify_frame_consumed.notify();
                 }
                 _ => {}
@@ -230,6 +304,64 @@ impl TcpSession for ScreenTransmitSession {
         }
 
         Ok(())
+    }
+
+    fn tcp_write_diagnostics_interval(&self) -> Option<Duration> {
+        Some(Duration::from_secs(5))
+    }
+
+    fn on_tcp_write_diagnostics(&mut self, sample: TcpWriteDiagnostics) {
+        self.write_progress.observe_kernel_written(sample.kernel_written_bytes);
+        let now = Instant::now();
+        let (queued_frames, queued_configs) = {
+            let ops = self.pending_ops.lock().unwrap();
+            (
+                ops.iter().filter(|op| op.is_frame()).count(),
+                ops.iter().filter(|op| op.is_configure()).count(),
+            )
+        };
+        let progress = &self.write_progress;
+        let last = progress.last_kernel_frame;
+        let timing = self.clock.timing_diagnostics();
+        // This separate target is intentionally not the per-frame noisy
+        // screen_tx_session target filtered by SlipStream's Android logger.
+        // All values are metadata/counters, never video payloads.
+        info!(
+            target: "catplay_carplay::screen::tx::diagnostics",
+            "Screen TCP stream_id={} final={} interval_ms={} queued_frames={} queued_configs={} serialized_frames={} serialized_video_wire_bytes={} kernel_complete_frames={} userspace_pending_bytes={} kernel_written_total={} kernel_written_delta={} last_kernel_write_age_ms={:?} tcp_info_len={:?} tcp_rtt_us={:?} tcp_unacked_segments={:?} tcp_retransmits_total={:?} tcp_bytes_acked={:?} tcp_notsent_bytes={:?} tcp_peer_window_bytes={:?} clock_now_wire_pts={} last_serialized_wire_pts={:?} last_config_wire_pts={:?} last_kernel_frame_wire_pts={:?} last_kernel_frame_wire_bytes={:?} last_kernel_frame_pts_lead_ms_at_sample={:?} last_kernel_frame_keyframe={:?} last_kernel_opening_wire_pts={:?} evicted_frame_markers={} timing_requests={:?} timing_replies_kernel_accepted={:?} last_timing_request_age_ms={:?} last_timing_reply_age_ms={:?}",
+            self.stream_connection_id,
+            sample.final_sample,
+            sample.interval.as_millis(),
+            queued_frames,
+            queued_configs,
+            progress.serialized_frames,
+            progress.serialized_video_wire_bytes,
+            last.map_or(0, |frame| frame.sequence),
+            sample.userspace_pending_bytes,
+            sample.kernel_written_bytes,
+            sample.kernel_written_delta,
+            sample.last_kernel_write_age.map(|age| age.as_millis()),
+            sample.tcp_info.map(|tcp| tcp.returned_len),
+            sample.tcp_info.and_then(|tcp| tcp.rtt_us),
+            sample.tcp_info.and_then(|tcp| tcp.unacked_segments),
+            sample.tcp_info.and_then(|tcp| tcp.total_retransmits),
+            sample.tcp_info.and_then(|tcp| tcp.bytes_acked),
+            sample.tcp_info.and_then(|tcp| tcp.notsent_bytes),
+            sample.tcp_info.and_then(|tcp| tcp.peer_window_bytes),
+            self.clock.encode_local(now).0,
+            progress.last_serialized.map(|frame| frame.wire_pts),
+            progress.serialized_config_pts,
+            last.map(|frame| frame.wire_pts),
+            last.and_then(|frame| frame.wire_bytes),
+            last.map(|frame| pts_lead_ms(frame.local_pts, now)),
+            last.map(|frame| frame.keyframe),
+            progress.last_kernel_opening.map(|frame| frame.wire_pts),
+            progress.evicted_markers,
+            timing.map(|t| t.requests),
+            timing.map(|t| t.replies_kernel_accepted),
+            timing.and_then(|t| t.last_request_at).map(|at| now.saturating_duration_since(at).as_millis()),
+            timing.and_then(|t| t.last_reply_at).map(|at| now.saturating_duration_since(at).as_millis()),
+        );
     }
 
     async fn on_eof(&mut self, status: Option<RtspError>) {
@@ -285,4 +417,43 @@ mod tests {
         config.avcc.sps_pps = vec![0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x1e, 0x89, 0x8b, 0, 0, 1, 0x68, 0xce];
         assert!(video_config(&config, Instant::now(), &clock).is_ok());
     }
+
+    #[test]
+    fn a_partially_written_frame_is_not_kernel_complete() {
+        let now = Instant::now();
+        let mut progress = ScreenWriteProgress::default();
+        progress.serialized(Some(0), Some(1000), 123, now, true, true);
+        progress.serialized(Some(1200), Some(3000), 456, now + Duration::from_millis(30), false, false);
+        progress.observe_kernel_written(999);
+        assert!(progress.last_kernel_frame.is_none());
+        progress.observe_kernel_written(2999);
+        assert_eq!(progress.last_kernel_frame.unwrap().wire_pts, 123);
+        assert_eq!(progress.last_kernel_opening.unwrap().wire_pts, 123);
+        progress.observe_kernel_written(3000);
+        assert_eq!(progress.last_kernel_frame.unwrap().wire_pts, 456);
+        assert_eq!(progress.last_kernel_frame.unwrap().sequence, 2);
+        assert_eq!(progress.last_kernel_frame.unwrap().wire_bytes, Some(1800));
+        assert_eq!(progress.serialized_video_wire_bytes, 2800);
+        assert_eq!(progress.last_kernel_opening.unwrap().wire_pts, 123);
+        assert!(progress.markers.is_empty());
+    }
+
+    #[test]
+    fn diagnostic_markers_remain_bounded_and_pts_lead_has_a_sign() {
+        let now = Instant::now();
+        let mut progress = ScreenWriteProgress::default();
+        for i in 1..=ScreenWriteProgress::MAX_MARKERS + 10 {
+            progress.serialized(Some((i as u64 - 1) * 10), Some(i as u64 * 10), i as u64, now, false, false);
+        }
+        assert_eq!(progress.markers.len(), ScreenWriteProgress::MAX_MARKERS);
+        assert_eq!(progress.evicted_markers, 10);
+        progress.observe_kernel_written(105);
+        assert!(progress.last_kernel_frame.is_none());
+        let total = (ScreenWriteProgress::MAX_MARKERS + 10) as u64;
+        progress.observe_kernel_written(total * 10);
+        assert_eq!(progress.last_kernel_frame.unwrap().sequence, total);
+        assert_eq!(pts_lead_ms(now + Duration::from_millis(100), now), 100);
+        assert_eq!(pts_lead_ms(now, now + Duration::from_millis(100)), -100);
+    }
+
 }

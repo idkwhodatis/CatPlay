@@ -1,4 +1,5 @@
 mod tcp_bind;
+mod tcp_diagnostics;
 mod tcp_bootstrap;
 mod tcp_helper;
 mod tcp_helper_task;
@@ -10,6 +11,7 @@ mod bm_util;
 mod bm_queue;
 
 pub use tcp_bind::*;
+pub use tcp_diagnostics::{TcpInfo, TcpWriteDiagnostics};
 pub use tcp_bootstrap::*;
 pub use tcp_helper::*;
 pub use tcp_helper_task::*;

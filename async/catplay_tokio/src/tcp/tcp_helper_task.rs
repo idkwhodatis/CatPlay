@@ -1,4 +1,4 @@
-use std::{io, net::SocketAddr, sync::Arc};
+use std::{io, net::SocketAddr, sync::Arc, time::Instant};
 
 use catplay_util::{EventSleeper, LazyAsync};
 use futures::StreamExt;
@@ -14,7 +14,7 @@ use tokio::{
 };
 use tokio_util::{codec::FramedRead, sync::CancellationToken};
 
-use super::{BytesMutQueue, TcpBootstrap, TcpSession, TcpSinkBuffer};
+use super::{BytesMutQueue, TcpBootstrap, TcpSession, TcpSinkBuffer, TcpWriteDiagnostics, tcp_diagnostics::{TcpWriteTracker, read_tcp_info}};
 use crate::CItem;
 
 #[derive(Debug, PartialEq, Clone)]
@@ -47,6 +47,30 @@ struct TcpHelperInitialized<F: TcpSession> {
     write: OwnedWriteHalf,
     local_addr: Option<SocketAddr>,
     peer_addr: Option<SocketAddr>,
+    kernel_written_total: u64,
+    write_diagnostics: Option<TcpWriteTracker>,
+}
+
+impl<F: TcpSession> TcpHelperInitialized<F> {
+    fn flush_queue(&mut self, composites: &mut BytesMutQueue) -> io::Result<()> {
+        let before = self.kernel_written_total;
+        let result = TcpSinkBuffer::<F>::flush_queue(&self.write, composites, &mut self.kernel_written_total);
+        // A later syscall may fail even if earlier writes in this flush
+        // succeeded. Their accepted bytes must still be counted.
+        if self.kernel_written_total != before && let Some(tracker) = &mut self.write_diagnostics {
+            tracker.on_progress();
+        }
+        result
+    }
+
+    fn diagnostics(&mut self, composites: &BytesMutQueue, final_sample: bool) -> Option<TcpWriteDiagnostics> {
+        let tracker = self.write_diagnostics.as_mut()?;
+        let now = Instant::now();
+        if !tracker.due(now, final_sample) {
+            return None;
+        }
+        Some(tracker.sample(now, self.kernel_written_total, composites.queued_bytes(), read_tcp_info(&self.write), final_sample))
+    }
 }
 
 enum TcpSleepOutcome<Item, Error> {
@@ -102,11 +126,15 @@ impl<F: TcpSession> TcpHelperTask<F> {
         let err = ret.err();
         let ext_err = err.clone();
 
-        if let Some((stream, composites)) = self.write_and_composites_mut() {
-            let _ = TcpSinkBuffer::<F>::flush_queue(stream, composites);
-            let _ret = stream.shutdown().await;
+        let final_diagnostics = if let TcpHelperTaskState::Initialized(init) = &mut self.state {
+            let _ = init.flush_queue(&mut self.composites);
+            let sample = init.diagnostics(&self.composites, true);
+            let _ret = init.write.shutdown().await;
             // warn!("shutdown() returned {ret:?}");
-        }
+            sample
+        } else {
+            None
+        };
 
         // if let Ok((stream, composites)) = self.initialized_and_composites_mut() {
         //     warn!("Starting stream.framed.next() POLL");
@@ -119,6 +147,9 @@ impl<F: TcpSession> TcpHelperTask<F> {
 
         {
             let mut session = self.session.lock().await;
+            if let Some(sample) = final_diagnostics {
+                session.on_tcp_write_diagnostics(sample);
+            }
             session.on_eof(err).await;
             session.shutdown().await;
             self.had_shutdown = true;
@@ -181,6 +212,8 @@ impl<F: TcpSession> TcpHelperTask<F> {
             write,
             local_addr,
             peer_addr,
+            kernel_written_total: 0,
+            write_diagnostics: session.tcp_write_diagnostics_interval().map(TcpWriteTracker::new),
         });
         Ok(())
     }
@@ -223,8 +256,13 @@ impl<F: TcpSession> TcpHelperTask<F> {
         let session_arc = self.session.clone();
         let mut session = session_arc.lock().await;
         let (init, composites) = self.initialized_and_composites_mut()?;
-        let mut out = TcpSinkBuffer::new(composites, init.framed.decoder_mut());
-        session.reconcile(&mut out).await?;
+        let kernel_written_total = init.write_diagnostics.as_ref().map(|_| init.kernel_written_total);
+        let mut out = TcpSinkBuffer::new(composites, init.framed.decoder_mut()).with_kernel_written_total(kernel_written_total);
+        let result = session.reconcile(&mut out).await;
+        if let Some(sample) = init.diagnostics(composites, false) {
+            session.on_tcp_write_diagnostics(sample);
+        }
+        result?;
         Ok(TcpReconcileOutcome::Continue)
     }
 
@@ -264,7 +302,7 @@ impl<F: TcpSession> TcpHelperTask<F> {
                         self.sleep_outcome = Some(TcpSleepOutcome::Cancelled);
                     }
                     _ = write.writable(), if !composites.is_empty() => {
-                        if let Err(e) = TcpSinkBuffer::<F>::flush_queue(write, composites) {
+                        if let Err(e) = init.flush_queue(composites) {
                             self.sleep_outcome = Some(TcpSleepOutcome::Error(e.into()));
                             return;
                         }
@@ -292,15 +330,9 @@ impl<F: TcpSession> TcpHelperTask<F> {
         let session_arc = self.session.clone();
         let mut session = session_arc.lock().await;
         let (init, composites) = self.initialized_and_composites_mut()?;
-        let mut out = TcpSinkBuffer::new(composites, init.framed.decoder_mut());
+        let kernel_written_total = init.write_diagnostics.as_ref().map(|_| init.kernel_written_total);
+        let mut out = TcpSinkBuffer::new(composites, init.framed.decoder_mut()).with_kernel_written_total(kernel_written_total);
         session.on_msg(&mut out, msg).await
-    }
-
-    fn write_and_composites_mut(&mut self) -> Option<(&mut OwnedWriteHalf, &mut BytesMutQueue)> {
-        match (&mut self.state, &mut self.composites) {
-            (TcpHelperTaskState::Initialized(init), composites) => Some((&mut init.write, composites)),
-            (TcpHelperTaskState::Bootstrapping { .. } | TcpHelperTaskState::Eof, _) => None,
-        }
     }
 
     fn initialized_and_composites_mut(&mut self) -> Result<(&mut TcpHelperInitialized<F>, &mut BytesMutQueue), F::Error> {

@@ -1,6 +1,7 @@
 use std::{
     io,
     net::{SocketAddr, TcpStream},
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -10,7 +11,7 @@ use catplay_util::{AsyncShutdown, EventSleeper};
 pub use tokio_util::codec::Decoder;
 pub use tokio_util::codec::Encoder;
 
-use crate::TcpSink;
+use crate::{TcpSink, TcpWriteDiagnostics};
 
 pub type CError<C> = <C as Decoder>::Error;
 pub type CErrorEnc<C> = <C as Encoder<CItem<C>>>::Error;
@@ -39,6 +40,14 @@ where
     fn init_stream(&mut self, _stream: &mut TcpStream) -> Result<(), Self::Error> {
         Ok(())
     }
+
+    /// Opt in to occasional socket-write/queue diagnostics. The helper does
+    /// not request TCP_INFO on behalf of sessions that leave this disabled.
+    fn tcp_write_diagnostics_interval(&self) -> Option<Duration> {
+        None
+    }
+
+    fn on_tcp_write_diagnostics(&mut self, _sample: TcpWriteDiagnostics) {}
 
     /// Creates new instance of codec.
     fn init_codec(&mut self) -> Result<Self::Codec, Self::Error>;

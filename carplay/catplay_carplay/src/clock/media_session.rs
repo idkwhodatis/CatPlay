@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use crate::clock::{Clock, ClockMonotonic, MediaClock, MediaPll, NtpU64, RtcpTimeSyncPacket};
+use crate::clock::{Clock, ClockMonotonic, MediaClock, MediaPll, NtpU64, RtcpTimeSyncPacket, TimingDiagnostics};
 use log::{debug, trace};
 
 /// Time sync packets carry this offset; frame and HID timestamps do not.
@@ -25,6 +25,7 @@ pub struct MediaClockSession<C: Clock> {
     syncs: u64,
     best_rtt: i128,
     best_offset: i128,
+    timing_diagnostics: TimingDiagnostics,
 }
 
 impl<C: Clock> MediaClockSession<C> {
@@ -37,6 +38,7 @@ impl<C: Clock> MediaClockSession<C> {
             best_rtt: i128::MAX,
             best_offset: 0,
             pll: None,
+            timing_diagnostics: TimingDiagnostics::default(),
         }
     }
 }
@@ -54,6 +56,10 @@ impl MediaClockSession<ClockMonotonic> {
 }
 
 impl<C: Clock> MediaClock for MediaClockSession<C> {
+    fn timing_diagnostics(&self) -> Option<TimingDiagnostics> {
+        Some(self.timing_diagnostics)
+    }
+
     fn decode_remote(&self, pts: NtpU64) -> Option<Instant> {
         let Some(ref pll) = self.pll else {
             // Either iPhone wants to perform a decode, and it's not possible - we don't know/track time domain of HU
@@ -91,6 +97,16 @@ impl<C: Clock> MediaClock for MediaClockSession<C> {
 }
 
 impl<C: Clock> MediaClockSession<C> {
+    pub(crate) fn note_timing_exchange(&mut self, at: Instant, reply_kernel_accepted: bool) {
+        let diagnostics = &mut self.timing_diagnostics;
+        diagnostics.requests += 1;
+        diagnostics.last_request_at = Some(at);
+        if reply_kernel_accepted {
+            diagnostics.replies_kernel_accepted += 1;
+            diagnostics.last_reply_at = Some(at);
+        }
+    }
+
     /// As an iPhone, generate response to time sync request.
     pub fn respond(&self, ping: RtcpTimeSyncPacket) -> RtcpTimeSyncPacket {
         let now = NtpU64::from_monotonic_nanos(self.clock.elapsed_ns() + NTP_UNIX_EPOCH_OFFSET_NS);
@@ -188,4 +204,21 @@ mod tests {
             sync.t3
         );
     }
+
+    #[test]
+    fn timing_observations_distinguish_failed_replies_from_accepted_replies() {
+        let mut session = MediaClockSession::<ClockMonotonic>::new();
+        let start = Instant::now();
+        assert!(session.timing_diagnostics().unwrap().last_request_at.is_none());
+        session.note_timing_exchange(start, true);
+        session.note_timing_exchange(start + Duration::from_secs(1), false);
+        let observed = session.timing_diagnostics().unwrap();
+        assert_eq!(observed.requests, 2);
+        assert_eq!(observed.replies_kernel_accepted, 1);
+        assert_eq!(observed.last_request_at, Some(start + Duration::from_secs(1)));
+        assert_eq!(observed.last_reply_at, Some(start));
+        // Sender-side UDP observations are not remote clock synchronization.
+        assert!(!session.is_synchronized());
+    }
+
 }

@@ -52,10 +52,16 @@ impl UdpSession for TimingServer {
         let mut clock = self.clock.lock().unwrap();
 
         if let Some(resp) = self.respond(&mut clock, data) {
-            if let Err(err) = sink.send(&resp) {
-                log::warn!("Time sync reply failed: {err:?}");
-            }
-            self.last_received.replace(Instant::now());
+            let sent = match sink.send(&resp) {
+                Ok(()) => true,
+                Err(err) => {
+                    log::warn!("Time sync reply failed: {err:?}");
+                    false
+                }
+            };
+            let now = Instant::now();
+            self.last_received.replace(now);
+            clock.note_timing_exchange(now, sent);
         }
 
         Ok(())

@@ -66,7 +66,21 @@ fn test_clock() {
     assert_eq!(test, clock.decode_ns(clock.encode_ns(test)));
 }
 
+/// Sender-side observations of valid timing requests and locally accepted
+/// UDP replies. They do not tell us whether the peer synchronized its PLL.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TimingDiagnostics {
+    pub requests: u64,
+    pub replies_kernel_accepted: u64,
+    pub last_request_at: Option<Instant>,
+    pub last_reply_at: Option<Instant>,
+}
+
 pub trait MediaClock: Send {
+    fn timing_diagnostics(&self) -> Option<TimingDiagnostics> {
+        None
+    }
+
     /// Checks whether the clock was already synchronized with remote and can perform pts decoding.
     fn is_synchronized(&self) -> bool;
 
@@ -105,6 +119,10 @@ impl MediaClockProxy {
 }
 
 impl MediaClock for MediaClockProxy {
+    fn timing_diagnostics(&self) -> Option<TimingDiagnostics> {
+        self.clock.lock().unwrap().timing_diagnostics()
+    }
+
     fn is_synchronized(&self) -> bool {
         self.clock.lock().unwrap().is_synchronized()
     }
