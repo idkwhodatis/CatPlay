@@ -134,19 +134,23 @@ impl<T: RtspTransmitterCallback> TcpSession for RtspTransmitter<T> {
             self.callback.on_event(RtspTransmitterEvent::Encrypted { shared_secret }).await;
         }
 
-        let out: Vec<_> = self.rtsp_drain.drain().into_iter().map(|req| req.into()).collect();
-        for req in &out {
-            if let Some(tracer) = self.tracer.as_ref()
-                && let RtspFrame::Request(req) = req
-            {
-                let req_for_trace = req.clone();
-                strace!(tracer, "Sending request: \n{}", req_for_trace);
+        // Keep unsent advisory requests cancellable while earlier bytes back up.
+        // The TCP helper reconciles again after each writable notification.
+        if sink.is_writable() {
+            let out: Vec<_> = self.rtsp_drain.drain().into_iter().map(|req| req.into()).collect();
+            for req in &out {
+                if let Some(tracer) = self.tracer.as_ref()
+                    && let RtspFrame::Request(req) = req
+                {
+                    let req_for_trace = req.clone();
+                    strace!(tracer, "Sending request: \n{}", req_for_trace);
+                }
+
+                trace!("Sending request: \n{req}");
             }
 
-            trace!("Sending request: \n{req}");
+            sink.write(out)?;
         }
-
-        sink.write(out)?;
 
         if *self.inner.pending_close.lock().unwrap() {
             return Err(RtspError::DisconnectNow);
@@ -219,4 +223,54 @@ impl<T: RtspTransmitterCallback> EventSleeper for RtspTransmitter<T> {
 
 impl<T: RtspTransmitterCallback> AsyncShutdown for RtspTransmitter<T> {
     async fn shutdown(&mut self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rtsp_frame::{RtspMethod, RtspRequest};
+    use catplay_tokio::{BytesMutQueue, TcpSinkBuffer};
+    use std::time::Duration;
+
+    struct Callback;
+    #[async_trait]
+    impl EventSink<RtspTransmitterEvent, ()> for Callback {
+        async fn on_event<'a>(&mut self, _event: RtspTransmitterEvent) {}
+    }
+    impl EventSleeper for Callback {}
+    impl EventReconciler for Callback {
+        type Error = RtspError;
+    }
+    impl AsyncShutdown for Callback {}
+    impl RtspTransmitterCallback for Callback {}
+
+    #[tokio::test]
+    async fn backed_up_sink_defers_serialization_and_preserves_control_after_feedback_cancellation() {
+        let mut transmitter = RtspTransmitter::new(Callback);
+        let Some(RtspTransmitterEvent::Init { queue, .. }) = transmitter.pending_init.take() else {
+            panic!("missing RTSP queue");
+        };
+        let feedback = queue.request_advisory_timeout(
+            RtspRequest::new(RtspMethod::Post, "/feedback"),
+            Duration::from_secs(2),
+        );
+        let _control = queue.request(RtspRequest::new(RtspMethod::Setup, "/"));
+        let mut codec = AirPlayTransportCodec::new(false);
+        let mut bytes = BytesMutQueue::new();
+        bytes.tail_mut().extend_from_slice(b"existing bytes");
+        let existing = bytes.queued_bytes();
+
+        transmitter.reconcile(&mut TcpSinkBuffer::new(&mut bytes, &mut codec)).await.unwrap();
+        assert_eq!(bytes.queued_bytes(), existing);
+        assert_eq!(queue.outgoing_size(), 2);
+        drop(feedback);
+        assert_eq!(queue.outgoing_size(), 1);
+
+        bytes.drain_written(existing);
+        transmitter.reconcile(&mut TcpSinkBuffer::new(&mut bytes, &mut codec)).await.unwrap();
+        assert_eq!(queue.outgoing_size(), 0);
+        let serialized = bytes.first().unwrap();
+        assert!(serialized.starts_with(b"SETUP "));
+        assert!(!serialized.windows(b"/feedback".len()).any(|part| part == b"/feedback"));
+    }
 }

@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::{sync::Arc, time::{Duration, Instant}};
 
 use crate::{
     common::AIRPLAY_TX_SDK_USER_AGENT,
@@ -137,15 +137,22 @@ impl AirPlayRtspClient {
     }
 
     pub async fn feedback_payload(&self) -> RtspResult<Option<FeedbackPayload>> {
+        self.feedback_payload_timed().await.map(|(_, payload)| payload)
+    }
+
+    pub(crate) async fn feedback_payload_timed(&self) -> RtspResult<(Duration, Option<FeedbackPayload>)> {
         let mut req = RtspRequest::new(RtspMethod::Post, "/feedback");
         req.set_header(HttpHeader::UserAgent, AIRPLAY_TX_SDK_USER_AGENT);
-        let resp = self.rtsp.request_timeout(req, self.timeout).await?.ok()?;
+        let started = Instant::now();
+        let (received_at, resp) = self.rtsp.request_advisory_timeout(req, self.timeout).received().await?;
+        let resp = resp.ok()?;
+        let elapsed = received_at.duration_since(started);
 
         if resp.payload.is_empty() {
-            return Ok(None);
+            return Ok((elapsed, None));
         }
 
-        Ok(Some(resp.get_plist()?))
+        Ok((elapsed, Some(resp.get_plist()?)))
     }
 
     pub fn feedback_throwaway(&self) {

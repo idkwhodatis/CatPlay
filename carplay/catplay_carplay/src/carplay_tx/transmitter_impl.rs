@@ -21,7 +21,8 @@ use crate::{
     screen::tx::{ScreenTransmitProxy, ScreenTransmitSession},
 };
 
-type FeedbackResult = (Instant, RtspResult<Option<FeedbackPayload>>);
+type TimedFeedback = (Duration, Option<FeedbackPayload>);
+type FeedbackResult = (Instant, RtspResult<TimedFeedback>);
 
 /// Feedback is advisory; a slow reply must not block screen teardown, event handling or SETUP.
 #[derive(EventSleeper)]
@@ -49,7 +50,7 @@ impl FeedbackPoll {
         self.pending.is_none()
     }
 
-    fn start(&mut self, now: Instant, future: impl Future<Output = RtspResult<Option<FeedbackPayload>>> + Send + 'static) {
+    fn start(&mut self, now: Instant, future: impl Future<Output = RtspResult<TimedFeedback>> + Send + 'static) {
         debug_assert!(self.pending.is_none());
         self.pending = Some(LazyAsync::new(move || async move { (now, future.await) }));
     }
@@ -455,7 +456,7 @@ impl AirPlayTransmitterImpl {
         let streams = payload.as_ref().map(|payload| &payload.streams);
         let level = if summary.slow { log::Level::Warn } else { log::Level::Info };
         log::log!(level,
-            "Receiver stream feedback rtt_ms={} samples={} min_us={} max_us={} mean_us={} recovered={} streams={:?}",
+            "Receiver stream feedback request_to_response_ms={} samples={} min_us={} max_us={} mean_us={} recovered={} streams={:?}",
             rtt.as_millis(), summary.samples, summary.min_us, summary.max_us, summary.mean_us, summary.recovered, streams,
         );
     }
@@ -464,11 +465,11 @@ impl AirPlayTransmitterImpl {
         let now = Instant::now();
         if let Some((started, result)) = self.feedback.take() {
             match result {
-                Ok(payload) => self.handle_feedback_payload(payload, started.elapsed()),
+                Ok((elapsed, payload)) => self.handle_feedback_payload(payload, elapsed),
                 Err(err) => {
                     self.feedback_diagnostics.failed = true;
                     warn!(
-                        "RTSP /feedback failed after {} ms (UDP keep-alive enabled={}): {err:?}",
+                        "RTSP /feedback failure observed after {} ms (UDP keep-alive enabled={}): {err:?}",
                         started.elapsed().as_millis(),
                         self.streams.keep_alive.is_some()
                     );
@@ -480,7 +481,7 @@ impl AirPlayTransmitterImpl {
         if self.feedback.due(now) && !self.is_idle().await {
             debug!("Sending /feedback");
             let client = self.streams.client.as_ref().unwrap().with_timeout(FeedbackPoll::TIMEOUT);
-            self.feedback.start(now, async move { client.feedback_payload().await });
+            self.feedback.start(now, async move { client.feedback_payload_timed().await });
         }
 
         Ok(())
@@ -559,7 +560,7 @@ mod feedback_tests {
         let mut poll = FeedbackPoll::new(now);
         assert!(poll.due(now));
         let request = queue.request_timeout(RtspRequest::new(RtspMethod::Post, "/feedback"), FeedbackPoll::TIMEOUT);
-        poll.start(now, async move { request.await.map(|_| None) });
+        poll.start(now, async move { request.await.map(|_| (Duration::ZERO, None)) });
         assert!(!poll.due(now + FeedbackPoll::INTERVAL));
         assert!(poll.take().is_none());
 
@@ -583,7 +584,7 @@ mod feedback_tests {
         let mut poll = FeedbackPoll::new(now);
         assert!(poll.due(now));
         let stale = queue.request_timeout(RtspRequest::new(RtspMethod::Post, "/feedback"), Duration::from_millis(5));
-        poll.start(now, async move { stale.await.map(|_| None) });
+        poll.start(now, async move { stale.await.map(|_| (Duration::ZERO, None)) });
         let sent = drain.drain();
         poll.sleep().await;
         assert!(matches!(poll.take().unwrap().1, Err(RtspError::Timeout)));
