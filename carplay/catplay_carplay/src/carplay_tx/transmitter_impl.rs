@@ -1,5 +1,5 @@
 use catplay_tokio::TcpHelper;
-use catplay_util::{AsyncShutdown, EventReconciler, EventSleeper, deadline, mpsc};
+use catplay_util::{AsyncShutdown, EventReconciler, EventSleeper, LazyAsync, deadline, mpsc};
 use futures::{FutureExt, StreamExt};
 use log::{debug, info, trace, warn};
 use std::time::{Duration, Instant};
@@ -21,11 +21,50 @@ use crate::{
     screen::tx::{ScreenTransmitProxy, ScreenTransmitSession},
 };
 
+type FeedbackResult = (Instant, RtspResult<Option<FeedbackPayload>>);
+
+/// Feedback is advisory; a slow reply must not block screen teardown, event handling or SETUP.
+#[derive(EventSleeper)]
+#[sleep(deadline(self.next))]
+struct FeedbackPoll {
+    next: Instant,
+    #[sleep]
+    pending: Option<LazyAsync<FeedbackResult>>,
+}
+
+impl FeedbackPoll {
+    const INTERVAL: Duration = Duration::from_secs(1);
+    const TIMEOUT: Duration = Duration::from_secs(2);
+
+    fn new(now: Instant) -> Self {
+        Self { next: now, pending: None }
+    }
+
+    fn due(&mut self, now: Instant) -> bool {
+        if now < self.next {
+            return false;
+        }
+        // While the future is pending, the deadline remains a harmless bounded wakeup.
+        self.next = now + Self::INTERVAL;
+        self.pending.is_none()
+    }
+
+    fn start(&mut self, now: Instant, future: impl Future<Output = RtspResult<Option<FeedbackPayload>>> + Send + 'static) {
+        debug_assert!(self.pending.is_none());
+        self.pending = Some(LazyAsync::new(move || async move { (now, future.await) }));
+    }
+
+    fn take(&mut self) -> Option<FeedbackResult> {
+        let result = self.pending.as_mut()?.take()?;
+        self.pending = None;
+        Some(result)
+    }
+}
+
 #[derive(EventSleeper, EventReconciler, AsyncShutdown)]
 #[reconcile_error(AirPlayTransmitterSessionError)]
 #[reconcile_func(send_feedback)]
 #[reconcile_func(reconcile)]
-#[sleep(deadline(self.next_feedback))]
 pub struct AirPlayTransmitterImpl {
     #[sleep]
     #[reconcile]
@@ -41,7 +80,8 @@ pub struct AirPlayTransmitterImpl {
     teardown_queue_tx: mpsc::UnboundedSender<StreamType>,
     teardown_error: Option<RtspError>,
 
-    next_feedback: Instant,
+    #[sleep]
+    feedback: FeedbackPoll,
 }
 
 #[derive(EventSleeper, EventReconciler, AsyncShutdown)]
@@ -77,7 +117,6 @@ impl Default for MediaStreams {
 
 impl AirPlayTransmitterImpl {
     const TCP_CONN_TIMEOUT_SCREEN: Duration = Duration::from_millis(2000);
-    const FEEDBACK_INTERVAL: Duration = Duration::from_millis(1000);
 
     pub fn new(streams: AirPlayTransmitterBootstrapStreams) -> Self {
         let (teardown_queue_tx, teardown_queue) = mpsc::unbounded();
@@ -88,7 +127,7 @@ impl AirPlayTransmitterImpl {
             teardown_queue,
             teardown_queue_tx,
             teardown_error: Default::default(),
-            next_feedback: Instant::now(),
+            feedback: FeedbackPoll::new(Instant::now()),
         }
     }
 
@@ -346,27 +385,22 @@ impl AirPlayTransmitterImpl {
 
     async fn send_feedback(&mut self) -> Result<(), AirPlayTransmitterSessionError> {
         let now = Instant::now();
-
-        if now < self.next_feedback {
-            return Ok(());
+        if let Some((started, result)) = self.feedback.take() {
+            match result {
+                Ok(Some(payload)) => self.handle_feedback_payload(payload, started.elapsed()),
+                Ok(None) => trace!("Received /feedback without payload"),
+                Err(err) => warn!(
+                    "RTSP /feedback failed after {} ms (UDP keep-alive enabled={}): {err:?}",
+                    started.elapsed().as_millis(),
+                    self.streams.keep_alive.is_some()
+                ),
+            }
         }
 
-        self.next_feedback = now + Self::FEEDBACK_INTERVAL;
-
-        if self.is_idle().await {
-            return Ok(());
-        }
-
-        debug!("Sending /feedback");
-
-        match self.streams.client.as_ref().unwrap().feedback_payload().await {
-            Ok(Some(payload)) => self.handle_feedback_payload(payload, now.elapsed()),
-            Ok(None) => trace!("Received /feedback without payload"),
-            Err(err) => warn!(
-                "RTSP /feedback failed after {} ms (UDP keep-alive enabled={}): {err:?}",
-                now.elapsed().as_millis(),
-                self.streams.keep_alive.is_some()
-            ),
+        if self.feedback.due(now) && !self.is_idle().await {
+            debug!("Sending /feedback");
+            let client = self.streams.client.as_ref().unwrap().with_timeout(FeedbackPoll::TIMEOUT);
+            self.feedback.start(now, async move { client.feedback_payload().await });
         }
 
         Ok(())
@@ -392,4 +426,56 @@ impl AirPlayTransmitterImpl {
 
         Ok(())
     }
+}
+
+
+#[cfg(test)]
+mod feedback_tests {
+    use super::*;
+    use crate::rtsp_frame::{HttpStatus, RtspMethod, RtspQueue, RtspRequest, RtspResponse};
+
+    #[tokio::test]
+    async fn pending_feedback_does_not_block_or_consume_control_responses() {
+        let (queue, mut drain) = RtspQueue::new();
+        let now = Instant::now();
+        let mut poll = FeedbackPoll::new(now);
+        assert!(poll.due(now));
+        let request = queue.request_timeout(RtspRequest::new(RtspMethod::Post, "/feedback"), FeedbackPoll::TIMEOUT);
+        poll.start(now, async move { request.await.map(|_| None) });
+        assert!(!poll.due(now + FeedbackPoll::INTERVAL));
+        assert!(poll.take().is_none());
+
+        // A SETUP/TEARDOWN response is routed by CSeq even while feedback is unanswered.
+        let control = queue.request(RtspRequest::new(RtspMethod::Post, "/control"));
+        let sent = drain.drain();
+        assert_eq!(sent.len(), 2);
+        drain.feed(RtspResponse::new(sent[1].cseq, HttpStatus::Ok));
+        assert_eq!(control.await.unwrap().status, HttpStatus::Ok);
+        assert!(poll.take().is_none());
+        drain.feed(RtspResponse::new(sent[0].cseq, HttpStatus::Ok));
+        poll.sleep().await;
+        assert!(poll.take().unwrap().1.is_ok());
+        assert!(poll.due(now + FeedbackPoll::INTERVAL * 2));
+    }
+
+    #[tokio::test]
+    async fn timed_out_feedback_cannot_complete_the_new_control_request() {
+        let (queue, mut drain) = RtspQueue::new();
+        let now = Instant::now();
+        let mut poll = FeedbackPoll::new(now);
+        assert!(poll.due(now));
+        let stale = queue.request_timeout(RtspRequest::new(RtspMethod::Post, "/feedback"), Duration::from_millis(5));
+        poll.start(now, async move { stale.await.map(|_| None) });
+        let sent = drain.drain();
+        poll.sleep().await;
+        assert!(matches!(poll.take().unwrap().1, Err(RtspError::Timeout)));
+
+        let control = queue.request(RtspRequest::new(RtspMethod::Post, "/control"));
+        let next = drain.drain();
+        drain.feed(RtspResponse::new(sent[0].cseq, HttpStatus::Ok));
+        assert_eq!(queue.size(), 1);
+        drain.feed(RtspResponse::new(next[0].cseq, HttpStatus::Ok));
+        assert!(control.await.is_ok());
+    }
+
 }
