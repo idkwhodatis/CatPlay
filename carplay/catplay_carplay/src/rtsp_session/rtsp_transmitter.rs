@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use catplay_tokio::{CItem, TcpSession, TcpSink};
 use catplay_tracing::{strace, tracer::SessionTracer};
 use catplay_util::{AsyncShutdown, EventReconciler, EventSink, EventSleeper, EventToken, event_select, notify::Notify};
-use log::{debug, warn};
+use log::{debug, trace, warn};
 
 use crate::{
     cipher::AirPlayCipherSaltType,
@@ -143,7 +143,7 @@ impl<T: RtspTransmitterCallback> TcpSession for RtspTransmitter<T> {
                 strace!(tracer, "Sending request: \n{}", req_for_trace);
             }
 
-            warn!("Sending request: \n{req}");
+            trace!("Sending request: \n{req}");
         }
 
         sink.write(out)?;
@@ -176,7 +176,7 @@ impl<T: RtspTransmitterCallback> TcpSession for RtspTransmitter<T> {
                 strace!(tracer, "Received response: \n{}", resp_for_trace);
             }
 
-            warn!("Received response: \n{resp}");
+            trace!("Received response: \n{resp}");
 
             self.rtsp_drain.feed(resp);
         }

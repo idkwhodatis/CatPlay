@@ -10,7 +10,7 @@ use catplay_plist::CachingSerializer;
 use catplay_tokio::{CItem, TcpSession, TcpSink};
 use catplay_util::{AsyncShutdown, EventSleeper, EventToken};
 use futures::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
-use log::{debug, warn};
+use log::{debug, trace, warn};
 
 use crate::{
     cipher::AirPlayCipherSaltType,
@@ -119,7 +119,7 @@ impl<T: EventServerCallback> EventsServer<T> {
 
     pub fn drain_next_response(&mut self, sink: &mut dyn TcpSink<Self>) -> RtspResult<()> {
         if let Some(resp) = self.next_response.take() {
-            warn!("Writing response -> {resp}");
+            trace!("Writing response -> {resp}");
             sink.write(vec![resp.into()])?;
         }
 
@@ -159,7 +159,7 @@ impl<T: EventServerCallback> TcpSession for EventsServer<T> {
                 return Err(RtspError::ProtocolViolationGeneric);
             };
 
-            warn!("Received event frame <- {request}");
+            trace!("Received event frame <- {request}");
 
             let id = self.next_id;
             self.next_id += 1;

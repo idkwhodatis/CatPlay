@@ -1,7 +1,7 @@
 use catplay_tokio::TcpHelper;
 use catplay_util::{AsyncShutdown, EventReconciler, EventSleeper, LazyAsync, deadline, mpsc};
 use futures::{FutureExt, StreamExt};
-use log::{debug, info, trace, warn};
+use log::{debug, info, warn};
 use std::time::{Duration, Instant};
 
 use crate::{
@@ -61,6 +61,73 @@ impl FeedbackPoll {
     }
 }
 
+/// Rate-limit healthy feedback without reducing the poll cadence or hiding a slow reply.
+#[derive(Default)]
+struct FeedbackDiagnostics {
+    last_report: Option<Instant>,
+    streams: Option<Vec<(u8, u64)>>,
+    failed: bool,
+    was_slow: bool,
+    samples: u64,
+    min_us: u128,
+    max_us: u128,
+    total_us: u128,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct FeedbackSummary {
+    samples: u64,
+    min_us: u128,
+    max_us: u128,
+    mean_us: u128,
+    slow: bool,
+    recovered: bool,
+}
+
+impl FeedbackDiagnostics {
+    const PERIOD: Duration = Duration::from_secs(10);
+    const SLOW: Duration = Duration::from_millis(200);
+
+    fn observe(&mut self, now: Instant, rtt: Duration, payload: Option<&FeedbackPayload>) -> Option<FeedbackSummary> {
+        // Sample rates and timestamps change on every poll; only topology is an event.
+        let streams = payload.map(|payload| {
+            let mut ids: Vec<_> = payload.streams.iter()
+                .map(|stream| (stream.stream_type as u8, stream.stream_connection_id)).collect();
+            ids.sort_unstable();
+            ids
+        });
+        let changed = self.streams != streams;
+        self.streams = streams;
+        let us = rtt.as_micros();
+        self.min_us = if self.samples == 0 { us } else { self.min_us.min(us) };
+        self.max_us = self.max_us.max(us);
+        self.total_us += us;
+        self.samples += 1;
+        let slow = rtt >= Self::SLOW;
+        let recovered = self.failed || self.was_slow && !slow;
+        self.failed = false;
+        self.was_slow = slow;
+        let due = self.last_report.is_none_or(|last| now.duration_since(last) >= Self::PERIOD);
+        if !due && !changed && !slow && !recovered {
+            return None;
+        }
+        self.last_report = Some(now);
+        let result = FeedbackSummary {
+            samples: self.samples,
+            min_us: self.min_us,
+            max_us: self.max_us,
+            mean_us: self.total_us / u128::from(self.samples),
+            slow,
+            recovered,
+        };
+        self.samples = 0;
+        self.min_us = 0;
+        self.max_us = 0;
+        self.total_us = 0;
+        Some(result)
+    }
+}
+
 #[derive(EventSleeper, EventReconciler, AsyncShutdown)]
 #[reconcile_error(AirPlayTransmitterSessionError)]
 #[reconcile_func(send_feedback)]
@@ -82,6 +149,7 @@ pub struct AirPlayTransmitterImpl {
 
     #[sleep]
     feedback: FeedbackPoll,
+    feedback_diagnostics: FeedbackDiagnostics,
 }
 
 #[derive(EventSleeper, EventReconciler, AsyncShutdown)]
@@ -128,6 +196,7 @@ impl AirPlayTransmitterImpl {
             teardown_queue_tx,
             teardown_error: Default::default(),
             feedback: FeedbackPoll::new(Instant::now()),
+            feedback_diagnostics: FeedbackDiagnostics::default(),
         }
     }
 
@@ -379,21 +448,32 @@ impl AirPlayTransmitterImpl {
         Ok(guard)
     }
 
-    fn handle_feedback_payload(&mut self, payload: FeedbackPayload, rtt: Duration) {
-        info!("Receiver stream feedback rtt_ms={} streams={:?}", rtt.as_millis(), payload.streams);
+    fn handle_feedback_payload(&mut self, payload: Option<FeedbackPayload>, rtt: Duration) {
+        let Some(summary) = self.feedback_diagnostics.observe(Instant::now(), rtt, payload.as_ref()) else {
+            return;
+        };
+        let streams = payload.as_ref().map(|payload| &payload.streams);
+        let level = if summary.slow { log::Level::Warn } else { log::Level::Info };
+        log::log!(level,
+            "Receiver stream feedback rtt_ms={} samples={} min_us={} max_us={} mean_us={} recovered={} streams={:?}",
+            rtt.as_millis(), summary.samples, summary.min_us, summary.max_us, summary.mean_us, summary.recovered, streams,
+        );
     }
 
     async fn send_feedback(&mut self) -> Result<(), AirPlayTransmitterSessionError> {
         let now = Instant::now();
         if let Some((started, result)) = self.feedback.take() {
             match result {
-                Ok(Some(payload)) => self.handle_feedback_payload(payload, started.elapsed()),
-                Ok(None) => trace!("Received /feedback without payload"),
-                Err(err) => warn!(
-                    "RTSP /feedback failed after {} ms (UDP keep-alive enabled={}): {err:?}",
-                    started.elapsed().as_millis(),
-                    self.streams.keep_alive.is_some()
-                ),
+                Ok(payload) => self.handle_feedback_payload(payload, started.elapsed()),
+                Err(err) => {
+                    self.feedback_diagnostics.failed = true;
+                    warn!(
+                        "RTSP /feedback failed after {} ms (UDP keep-alive enabled={}): {err:?}",
+                        started.elapsed().as_millis(),
+                        self.streams.keep_alive.is_some()
+                    );
+                }
+
             }
         }
 
@@ -433,6 +513,44 @@ impl AirPlayTransmitterImpl {
 mod feedback_tests {
     use super::*;
     use crate::rtsp_frame::{HttpStatus, RtspMethod, RtspQueue, RtspRequest, RtspResponse};
+
+    #[test]
+    fn feedback_summary_preserves_poll_statistics_and_reports_slow_recovery() {
+        let mut diag = FeedbackDiagnostics::default();
+        let now = Instant::now();
+        let ms = Duration::from_millis;
+        let first = diag.observe(now, ms(3), None).unwrap();
+        assert_eq!(first.samples, 1);
+        for i in 1..10 {
+            assert!(diag.observe(now + Duration::from_secs(i), ms(i + 2), None).is_none());
+        }
+        let report = diag.observe(now + Duration::from_secs(10), ms(12), None).unwrap();
+        assert_eq!(report.samples, 10);
+        assert_eq!((report.min_us, report.max_us, report.mean_us), (3000, 12000, 7500));
+        assert!(diag.observe(now + Duration::from_secs(11), ms(230), None).unwrap().slow);
+        assert!(diag.observe(now + Duration::from_secs(12), ms(4), None).unwrap().recovered);
+        diag.failed = true;
+        assert!(diag.observe(now + Duration::from_secs(13), ms(4), None).unwrap().recovered);
+        assert!(diag.observe(now + Duration::from_secs(14), ms(4), None).is_none());
+    }
+
+    #[test]
+    fn feedback_topology_changes_report_immediately_but_not_sample_clock_updates() {
+        let now = Instant::now();
+        let mut diag = FeedbackDiagnostics::default();
+        let mut payload = FeedbackPayload::new(&[crate::msg::StreamFeedback {
+            sr: Some(48000.0), stream_type: StreamType::MainHighAudio, stream_connection_id: 0,
+            sample_time: Some(0), timestamp: None, timestamp_raw_ns: None,
+        }]);
+        let rtt = Duration::from_millis(3);
+        assert!(diag.observe(now, rtt, Some(&payload)).is_some());
+        payload.streams[0].sample_time = Some(48000);
+        payload.streams[0].sr = Some(47999.0);
+        assert!(diag.observe(now + Duration::from_secs(1), rtt, Some(&payload)).is_none());
+        payload.streams[0].stream_connection_id = 1;
+        assert!(diag.observe(now + Duration::from_secs(2), rtt, Some(&payload)).is_some());
+        assert!(diag.observe(now + Duration::from_secs(3), rtt, None).is_some());
+    }
 
     #[tokio::test]
     async fn pending_feedback_does_not_block_or_consume_control_responses() {
