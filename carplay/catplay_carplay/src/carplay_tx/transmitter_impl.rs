@@ -2,7 +2,7 @@ use catplay_tokio::TcpHelper;
 use catplay_util::{AsyncShutdown, EventReconciler, EventSleeper, LazyAsync, deadline, mpsc};
 use futures::{FutureExt, StreamExt};
 use log::{debug, info, warn};
-use std::time::{Duration, Instant};
+use std::{collections::BTreeMap, time::{Duration, Instant}};
 
 use crate::{
     audio::{AudioCodec, AudioPlayerBox, AudioRecorderBox, codec::AudioEncoder},
@@ -73,9 +73,30 @@ struct FeedbackDiagnostics {
     min_us: u128,
     max_us: u128,
     total_us: u128,
+    rates: BTreeMap<(u8, u64), FeedbackRate>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq)]
+struct FeedbackRate {
+    count: u64,
+    invalid_or_missing: u64,
+    min_hz: Option<f32>,
+    max_hz: Option<f32>,
+}
+
+impl FeedbackRate {
+    fn observe(&mut self, rate: Option<f32>) {
+        if let Some(rate) = rate.filter(|rate| rate.is_finite() && *rate > 0.0) {
+            self.count += 1;
+            self.min_hz = Some(self.min_hz.map_or(rate, |min| min.min(rate)));
+            self.max_hz = Some(self.max_hz.map_or(rate, |max| max.max(rate)));
+        } else {
+            self.invalid_or_missing += 1;
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
 struct FeedbackSummary {
     samples: u64,
     min_us: u128,
@@ -83,6 +104,7 @@ struct FeedbackSummary {
     mean_us: u128,
     slow: bool,
     recovered: bool,
+    rates: BTreeMap<(u8, u64), FeedbackRate>,
 }
 
 impl FeedbackDiagnostics {
@@ -97,6 +119,12 @@ impl FeedbackDiagnostics {
             ids.sort_unstable();
             ids
         });
+        if let Some(payload) = payload {
+            for stream in &payload.streams {
+                self.rates.entry((stream.stream_type as u8, stream.stream_connection_id))
+                    .or_default().observe(stream.sr);
+            }
+        }
         let changed = self.streams != streams;
         self.streams = streams;
         let us = rtt.as_micros();
@@ -120,6 +148,7 @@ impl FeedbackDiagnostics {
             mean_us: self.total_us / u128::from(self.samples),
             slow,
             recovered,
+            rates: std::mem::take(&mut self.rates),
         };
         self.samples = 0;
         self.min_us = 0;
@@ -456,8 +485,8 @@ impl AirPlayTransmitterImpl {
         let streams = payload.as_ref().map(|payload| &payload.streams);
         let level = if summary.slow { log::Level::Warn } else { log::Level::Info };
         log::log!(level,
-            "Receiver stream feedback request_to_response_ms={} samples={} min_us={} max_us={} mean_us={} recovered={} streams={:?}",
-            rtt.as_millis(), summary.samples, summary.min_us, summary.max_us, summary.mean_us, summary.recovered, streams,
+            "Receiver stream feedback request_to_response_ms={} samples={} min_us={} max_us={} mean_us={} recovered={} streams={:?} rate_windows_by_type_id={:?}",
+            rtt.as_millis(), summary.samples, summary.min_us, summary.max_us, summary.mean_us, summary.recovered, streams, summary.rates,
         );
     }
 
@@ -551,6 +580,30 @@ mod feedback_tests {
         payload.streams[0].stream_connection_id = 1;
         assert!(diag.observe(now + Duration::from_secs(2), rtt, Some(&payload)).is_some());
         assert!(diag.observe(now + Duration::from_secs(3), rtt, None).is_some());
+    }
+
+    #[test]
+    fn feedback_rate_extrema_survive_summary_and_reset() {
+        let now = Instant::now();
+        let mut diag = FeedbackDiagnostics::default();
+        let mut payload = FeedbackPayload::new(&[crate::msg::StreamFeedback {
+            sr: Some(48000.0), stream_type: StreamType::MainHighAudio, stream_connection_id: 4,
+            sample_time: None, timestamp: None, timestamp_raw_ns: None,
+        }]);
+        let rtt = Duration::from_millis(3);
+        let first = diag.observe(now, rtt, Some(&payload)).unwrap();
+        assert_eq!(first.rates.values().next().unwrap().count, 1);
+        for (i, rate) in [(1, Some(47940.0)), (2, Some(48060.0)), (3, None)] {
+            payload.streams[0].sr = rate;
+            assert!(diag.observe(now + Duration::from_secs(i), rtt, Some(&payload)).is_none());
+        }
+        payload.streams[0].sr = Some(48000.0);
+        let report = diag.observe(now + Duration::from_secs(10), rtt, Some(&payload)).unwrap();
+        let rate = report.rates.values().next().unwrap();
+        assert_eq!((rate.count, rate.invalid_or_missing, rate.min_hz, rate.max_hz),
+            (3, 1, Some(47940.0), Some(48060.0)));
+        let report = diag.observe(now + Duration::from_secs(20), rtt, Some(&payload)).unwrap();
+        assert_eq!(report.rates.values().next().unwrap().min_hz, Some(48000.0));
     }
 
     #[tokio::test]

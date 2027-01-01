@@ -19,6 +19,9 @@ use crate::{
 pub struct RtpSessionTx<E: AudioEncoder> {
     recorder: Option<RtpRecorder<E>>,
     sent: u64,
+    prepared: u64,
+    frames_per_packet: usize,
+    stream_type: StreamType,
     last_report: Instant,
     #[sleep]
     recorder_notify: Notify,
@@ -72,6 +75,9 @@ impl<E: AudioEncoder> RtpSessionTx<E> {
         Ok(Self {
             recorder: Some(recorder),
             sent: 0,
+            prepared: 0,
+            frames_per_packet: samples_per_packet.get() / frame_size_in_samples.get(),
+            stream_type,
             last_report: Instant::now(),
             recorder_notify: encoder_wakeup,
             recorder_sink: Some(recoder),
@@ -89,8 +95,10 @@ impl<E: AudioEncoder> RtpSessionTx<E> {
             && let Some(peer) = peer
         {
             let mut sent = 0;
+            let mut prepared = 0;
             let ret = recorder.drain(|batch| {
                 let packets_prepared = batch.len();
+                prepared += packets_prepared as u64;
                 if packets_prepared == 0 {
                     return;
                 }
@@ -109,10 +117,14 @@ impl<E: AudioEncoder> RtpSessionTx<E> {
             });
 
             self.sent += sent;
+            self.prepared += prepared;
             let elapsed = self.last_report.elapsed();
             if elapsed >= Duration::from_secs(5) {
-                log::info!("Audio RTP output packets={} elapsed_ms={}", self.sent, elapsed.as_millis());
+                log::info!("Audio RTP output packets={} elapsed_ms={} stream_type={:?} prepared={} local_send_drops={} frames_per_packet={} local_sent_frames_per_s={:.2}",
+                    self.sent, elapsed.as_millis(), self.stream_type, self.prepared, self.prepared.saturating_sub(self.sent),
+                    self.frames_per_packet, self.sent as f64 * self.frames_per_packet as f64 / elapsed.as_secs_f64());
                 self.sent = 0;
+                self.prepared = 0;
                 self.last_report = Instant::now();
             }
             if let Err(err) = ret {
