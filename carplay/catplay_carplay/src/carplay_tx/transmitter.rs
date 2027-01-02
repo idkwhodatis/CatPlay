@@ -245,7 +245,9 @@ impl AirPlayTransmitterBootstrapSession {
 
         // Run the bootstrap process - TCP connect, HomeKit pairing, SETUP, /info and wait for result; return early, if failed
         debug!("Polling for transmitter initialization...");
-        let mut ret = result_rx.await.expect("sender was dropped")?;
+        let mut ret = result_rx
+            .await
+            .map_err(|_| AirPlayTransmitterBootstrapError::FailedToConnect(RtspError::Closed))??;
         debug!("Polling complete");
 
         // Take ownership over initialized helper streams like media clock, event socket etc.
@@ -315,7 +317,11 @@ impl AirPlayTransmitterBootstrapSession {
 
     fn send_result(&mut self, resp: BootstrapResult) {
         if let Some(result_tx) = self.result_tx.take() {
-            assert!(result_tx.send(resp).is_ok(), "receiver was dropped");
+            // The caller may cancel or time out while the TCP task is finishing.
+            // Dropping its unused result also releases any initialized streams.
+            if result_tx.send(resp).is_err() {
+                debug!("Bootstrap result discarded because the caller has gone away");
+            }
         }
     }
 
@@ -325,7 +331,8 @@ impl AirPlayTransmitterBootstrapSession {
 
     fn handle_setup_result(&mut self, resp: BootstrapResult) {
         if !self.wants_pair_setup
-            && let Err(err) = resp
+            && let Err(err) = &resp
+            && pairing_may_help(err)
         {
             self.wants_pair_setup = true;
             warn!("Failed first SETUP, attempting crypto upgrade: {err}");
@@ -605,10 +612,159 @@ impl Drop for AirPlayTransmitterBootstrapSession {
 
 impl RtspTransmitterCallback for AirPlayTransmitterBootstrapSession {}
 
+// Pairing upgrades transport security, not the accessory's /info plist schema.
+// In particular, do not replace a successful RTSP response's parse error with a
+// later pairing error. Keep the existing pairing path for security rejections.
+fn pairing_may_help(err: &AirPlayTransmitterBootstrapError) -> bool {
+    !matches!(err, AirPlayTransmitterBootstrapError::FailedInfo(RtspError::UnparsablePlist(_)))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::keep_alive_target;
+    use super::*;
+    use crate::rtsp_frame::HttpStatus;
+    use catplay_hap::HomekitStorageFile;
     use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
+
+    #[test]
+    fn only_unparsable_info_rules_out_pairing() {
+        let malformed = RtspError::UnparsablePlist(catplay_plist::from_bytes::<InfoMessageResponse>(b"").unwrap_err().into());
+        let forbidden = RtspError::Code(HttpStatus::Forbidden);
+        assert!(!pairing_may_help(&AirPlayTransmitterBootstrapError::FailedInfo(malformed.clone())));
+        assert!(pairing_may_help(&AirPlayTransmitterBootstrapError::FailedInfo(forbidden.clone())));
+        assert!(pairing_may_help(&AirPlayTransmitterBootstrapError::FailedInitialSetup(malformed)));
+        assert!(pairing_may_help(&AirPlayTransmitterBootstrapError::FailedInitialSetup(forbidden)));
+    }
+
+    #[test]
+    fn bootstrap_completion_is_safe_after_caller_cancellation() {
+        let (tx, rx) = oneshot::channel();
+        let mut session =
+            AirPlayTransmitterBootstrapSession::new(HomekitStorageFile::memory(), None, tx, vec![], "device".into(), "mac".into(), false);
+        drop(rx);
+        session.send_result(Ok(AirPlayTransmitterBootstrapStreams::default()));
+        assert!(session.result_tx.is_none());
+    }
+
+    #[test]
+    fn malformed_info_preserves_original_bootstrap_error() {
+        let (tx, mut rx) = oneshot::channel();
+        let mut session =
+            AirPlayTransmitterBootstrapSession::new(HomekitStorageFile::memory(), None, tx, vec![], "device".into(), "mac".into(), false);
+        let err = AirPlayTransmitterBootstrapError::FailedInfo(RtspError::UnparsablePlist(
+            catplay_plist::from_bytes::<InfoMessageResponse>(b"").unwrap_err().into(),
+        ));
+        session.handle_setup_result(Err(err.clone()));
+        assert!(!session.wants_pair_setup);
+        assert!(matches!(rx.try_recv().unwrap(), Some(Err(actual)) if actual == err));
+    }
+
+    // Read and consume each complete RTSP request, including its binary body.
+    async fn read_request(peer: &mut tokio::io::BufReader<tokio::net::TcpStream>) -> Option<(String, String, u32)> {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+        let mut line = String::new();
+        if peer.read_line(&mut line).await.unwrap() == 0 {
+            return None;
+        }
+        let mut words = line.split_ascii_whitespace();
+        let method = words.next().unwrap().to_owned();
+        let uri = words.next().unwrap().to_owned();
+        let mut length = 0;
+        let mut cseq = None;
+        loop {
+            line.clear();
+            assert_ne!(peer.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            let (name, value) = line.split_once(':').unwrap();
+            if name.eq_ignore_ascii_case("content-length") {
+                length = value.trim().parse().unwrap();
+            } else if name.eq_ignore_ascii_case("cseq") {
+                cseq = Some(value.trim().parse().unwrap());
+            }
+        }
+        peer.read_exact(&mut vec![0; length]).await.unwrap();
+        Some((method, uri, cseq.expect("missing CSeq")))
+    }
+
+    async fn respond(peer: &mut tokio::io::BufReader<tokio::net::TcpStream>, cseq: u32, status: &str, payload: &[u8]) {
+        use tokio::io::AsyncWriteExt;
+        let header = format!(
+            "RTSP/1.0 {status}\r\nCSeq: {cseq}\r\nContent-Type: application/x-apple-binary-plist\r\nContent-Length: {}\r\n\r\n",
+            payload.len()
+        );
+        peer.write_all(header.as_bytes()).await.unwrap();
+        peer.write_all(payload).await.unwrap();
+    }
+
+    async fn setup_fake_peer(listener: &tokio::net::TcpListener) -> (tokio::io::BufReader<tokio::net::TcpStream>, u32) {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut peer = tokio::io::BufReader::new(socket);
+        let (method, uri, cseq) = read_request(&mut peer).await.unwrap();
+        assert_eq!((method.as_str(), uri.as_str()), ("SETUP", "/setup"));
+        let mut payload = Vec::new();
+        catplay_plist::to_writer_binary(&mut payload, &crate::msg::InitialSetupResponse::default()).unwrap();
+        respond(&mut peer, cseq, "200 OK", &payload).await;
+        let (method, uri, cseq) = read_request(&mut peer).await.unwrap();
+        assert_eq!((method.as_str(), uri.as_str()), ("GET", "/info"));
+        (peer, cseq)
+    }
+
+    fn fake_bootstrap(peer_ip: SocketAddr) -> AirPlayTransmitterBootstrap {
+        AirPlayTransmitterBootstrap {
+            homekit: HomekitStorageFile::memory(),
+            peer_ip,
+            controller_features: vec![],
+            remote_homekit_id: None,
+            device_id: "device".into(),
+            mac_address: "02:00:00:00:00:01".into(),
+            pair_verify_first: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_info_does_not_send_pair_request_over_rtsp() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bootstrap = fake_bootstrap(listener.local_addr().unwrap());
+        let server = async {
+            let (mut peer, cseq) = setup_fake_peer(&listener).await;
+            respond(&mut peer, cseq, "200 OK", b"not a plist").await;
+            assert!(
+                read_request(&mut peer).await.is_none(),
+                "unexpected pairing traffic after invalid /info"
+            );
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(AirPlayTransmitterBootstrapSession::connect(bootstrap), server)
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            result,
+            Err(AirPlayTransmitterBootstrapError::FailedInfo(RtspError::UnparsablePlist(_)))
+        ));
+    }
+
+    #[tokio::test]
+    async fn access_denied_info_still_attempts_pairing_over_rtsp() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bootstrap = fake_bootstrap(listener.local_addr().unwrap());
+        let server = async {
+            let (mut peer, cseq) = setup_fake_peer(&listener).await;
+            respond(&mut peer, cseq, "403 Forbidden", b"").await;
+            let (method, uri, cseq) = read_request(&mut peer).await.expect("expected pairing traffic");
+            assert_eq!(method, "POST");
+            assert!(uri.starts_with("/pair-"));
+            respond(&mut peer, cseq, "403 Forbidden", b"").await;
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(AirPlayTransmitterBootstrapSession::connect(bootstrap), server)
+        })
+        .await
+        .unwrap();
+        assert!(result.is_err(), "pairing rejection must not bootstrap");
+    }
 
     #[test]
     fn missing_or_zero_keep_alive_port_never_uses_the_rtsp_port() {
