@@ -9,9 +9,10 @@ use log::debug;
 
 use crate::{
     screen::tx::{
-        screen_tx_session::ScreenTransmitOp,
+        screen_tx_session::{ScreenTransmitOp, ScreenTransportProgress},
         screen_tx_sink::{ScreenTransmitError, ScreenTransmitSink},
     },
+    rtsp_frame::RtspError,
     video::{AvccConfigExtended, EncodedVideoFrame, Pts},
 };
 pub struct ScreenTransmitProxy {
@@ -25,6 +26,8 @@ pub struct ScreenTransmitProxy {
     last_config: Option<AvccConfigExtended>,
 
     needs_keyframe: bool,
+    progress: Arc<Mutex<ScreenTransportProgress>>,
+    failure: Arc<Mutex<Option<RtspError>>>,
 }
 
 impl ScreenTransmitProxy {
@@ -45,7 +48,40 @@ impl ScreenTransmitProxy {
             max_queued_frames: max_queue,
             last_config: None,
             needs_keyframe: true,
+            progress: Arc::new(Mutex::new(ScreenTransportProgress::default())),
+            failure: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub(super) fn shared_progress(&self) -> Arc<Mutex<ScreenTransportProgress>> {
+        self.progress.clone()
+    }
+
+    pub(super) fn shared_failure(&self) -> Arc<Mutex<Option<RtspError>>> {
+        self.failure.clone()
+    }
+
+    /// Snapshot scoped to this specific screen socket, never inherited by a reopened stream.
+    pub fn transport_progress(&self) -> ScreenTransportProgress {
+        *self.progress.lock().unwrap()
+    }
+
+    pub fn recoverable_socket_failure(&self) -> bool {
+        self.failure.lock().unwrap().as_ref().is_some_and(screen_socket_recoverable)
+    }
+}
+
+/// Only a screen-local TCP disconnect may take the recovery path. Crypto,
+/// protocol and authentication errors must still terminate their session.
+pub fn screen_socket_recoverable(error: &RtspError) -> bool {
+    use std::io::ErrorKind;
+    match error {
+        RtspError::Closed => true,
+        RtspError::Io(error) => matches!(error.kind(),
+            ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted |
+            ErrorKind::BrokenPipe | ErrorKind::UnexpectedEof | ErrorKind::NotConnected |
+            ErrorKind::TimedOut | ErrorKind::ConnectionRefused),
+        _ => false,
     }
 }
 
@@ -97,44 +133,35 @@ impl ScreenTransmitSink for ScreenTransmitProxy {
             return Err((ScreenTransmitError::Closed, frame));
         }
 
-        if let Some(config) = frame.config.clone()
-            && let Err(err) = self.push_avcc_config(config, frame.pts)
-        {
-            return Err((err, frame));
-        }
-
-        if self.last_config.is_none() {
+        if self.last_config.is_none() && frame.config.is_none() {
             return Err((ScreenTransmitError::NotConfigured, frame));
         }
-
         if self.needs_keyframe && !frame.is_known_keyframe() {
             return Err((ScreenTransmitError::NeedsKeyframe, frame));
         }
 
         loop {
             let overflow = {
-                let ops = self.queue.lock().unwrap();
-                let queued = ops.iter().filter(|op| op.is_frame()).count();
-                queued > self.max_queued_frames
-            };
-
-            if *self.closed.lock().unwrap() {
-                return Err((ScreenTransmitError::Closed, frame));
-            }
-
-            if overflow {
-                // return Err(ScreenTransmitError::QueueOverflow);
-                event_select!(self.notify_frame_consumed);
-            } else {
+                let closed = self.closed.lock().unwrap();
+                if *closed { return Err((ScreenTransmitError::Closed, frame)); }
                 let mut ops = self.queue.lock().unwrap();
-                ops.push_back(ScreenTransmitOp::Frame(frame));
-                self.notify_frame_added.notify();
-                self.needs_keyframe = false;
-                break;
-            }
+                let queued = ops.iter().filter(|op| op.is_frame()).count();
+                if queued <= self.max_queued_frames {
+                    // Admit config and the corresponding frame atomically. A cancelled
+                    // overflow waiter cannot leave an orphaned opening config on wire.
+                    if let Some(config) = frame.config.clone() {
+                        ops.push_back(ScreenTransmitOp::Configure(config.clone(), frame.pts));
+                        self.last_config = Some(config);
+                    }
+                    ops.push_back(ScreenTransmitOp::Frame(frame));
+                    self.notify_frame_added.notify();
+                    self.needs_keyframe = false;
+                    return Ok(());
+                }
+                true
+            };
+            if overflow { event_select!(self.notify_frame_consumed); }
         }
-
-        Ok(())
     }
 }
 
@@ -149,6 +176,14 @@ impl Drop for ScreenTransmitProxy {
 #[cfg(test)]
 mod tests {
     use std::time::Instant;
+
+    #[test]
+    fn recovery_is_only_for_screen_transport_errors() {
+        assert!(screen_socket_recoverable(&RtspError::Closed));
+        assert!(screen_socket_recoverable(&std::io::Error::from(std::io::ErrorKind::ConnectionReset).into()));
+        assert!(!screen_socket_recoverable(&RtspError::ProtocolViolationGeneric));
+        assert!(!screen_socket_recoverable(&RtspError::UnexpectedState("bad config".into())));
+    }
 
     use super::*;
     use crate::video::AvccConfig;

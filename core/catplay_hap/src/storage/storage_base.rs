@@ -34,6 +34,11 @@ pub trait HomekitIdentity: Sync + Send {
 pub enum HomekitStorageError {
     #[error("Failed to flush HomeKit state to storage")]
     Failed,
+    #[error("HomeKit pairing changed during the exchange")]
+    Conflict,
+    #[cfg(feature = "std")]
+    #[error("HomeKit state was replaced, but directory sync failed: {0}")]
+    CommittedNotDurable(ArcBox<std::io::Error>),
     #[cfg(feature = "std")]
     #[error("I/O: {0}")]
     Io(ArcBox<std::io::Error>),
@@ -59,6 +64,12 @@ pub trait HomekitStorage: Sync + Send + HomekitIdentity {
 
     /// Save paired device
     fn add_paired(&self, id: Uuid, key: [u8; 32]) -> Result<(), HomekitStorageError>;
+
+    /// Atomically replace only the pairing that was observed before verification.
+    /// A storage implementation without this transaction must fail closed.
+    fn replace_paired(&self, _id: Uuid, _expected: Option<[u8; 32]>, _key: [u8; 32]) -> Result<(), HomekitStorageError> {
+        Err(HomekitStorageError::Failed)
+    }
 
     /// Save state to storage.
     fn flush(&self) -> Result<(), HomekitStorageError>;

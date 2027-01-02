@@ -8,7 +8,7 @@ use crate::{
     audio::{AudioCodec, AudioPlayerBox, AudioRecorderBox, codec::AudioEncoder},
     carplay_tx::{
         AirPlayTransmitterBootstrap, AirPlayTransmitterBootstrapError, AirPlayTransmitterBootstrapSession, AirPlayTransmitterSessionError,
-        StreamState, TeardownGuard, transmitter::AirPlayTransmitterBootstrapStreams,
+        StreamState, StreamStateError, TeardownGuard, transmitter::AirPlayTransmitterBootstrapStreams,
     },
     cipher::AirPlayStreamEncryption,
     events::CommandPending,
@@ -18,7 +18,7 @@ use crate::{
     },
     rtp::RtpReceiver,
     rtsp_frame::{RtspError, RtspFuture, RtspResult},
-    screen::tx::{ScreenTransmitProxy, ScreenTransmitSession},
+    screen::tx::{ScreenTransmitProxy, ScreenTransmitSession, screen_socket_recoverable},
 };
 
 type TimedFeedback = (Duration, Option<FeedbackPayload>);
@@ -173,8 +173,8 @@ pub struct AirPlayTransmitterImpl {
     media: MediaStreams,
 
     #[sleep]
-    teardown_queue: mpsc::UnboundedReceiver<StreamType>,
-    teardown_queue_tx: mpsc::UnboundedSender<StreamType>,
+    teardown_queue: mpsc::UnboundedReceiver<TeardownRequest>,
+    teardown_queue_tx: mpsc::UnboundedSender<TeardownRequest>,
     teardown_error: Option<RtspError>,
 
     #[sleep]
@@ -182,15 +182,24 @@ pub struct AirPlayTransmitterImpl {
     feedback_diagnostics: FeedbackDiagnostics,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum TeardownRequest {
+    Audio(StreamType),
+    Screen(u64),
+}
+
 #[derive(EventSleeper, EventReconciler, AsyncShutdown)]
 #[reconcile_error(AirPlayTransmitterSessionError)]
+#[reconcile_func(reconcile_screen)]
 struct MediaStreams {
     command_pending: Option<CommandPending>,
 
     #[sleep]
-    #[reconcile(|err| AirPlayTransmitterSessionError::StreamDisconnected(self.screen.stream_type(), err))]
     #[shutdown]
     screen: StreamState<TcpHelper<ScreenTransmitSession>>,
+    screen_generation: u64,
+    screen_fault_logged: bool,
+    screen_setup_uncertain: bool,
 
     #[sleep]
     #[reconcile(|err| AirPlayTransmitterSessionError::StreamDisconnected(self.main_audio.stream_type(), err))]
@@ -209,7 +218,38 @@ impl Default for MediaStreams {
             main_audio: StreamState::new(StreamType::MainAudio),
             alt_audio: StreamState::new(StreamType::AltAudio),
             screen: StreamState::new(StreamType::Screen),
+            screen_generation: 0,
+            screen_fault_logged: false,
+            screen_setup_uncertain: false,
         }
+    }
+}
+
+impl MediaStreams {
+    async fn reconcile_screen(&mut self) -> Result<(), AirPlayTransmitterSessionError> {
+        match self.screen.reconcile().await {
+            Ok(()) => Ok(()),
+            Err(StreamStateError::Socket(ref error)) if screen_socket_recoverable(error) => {
+                // The proxy for this exact stream observes its socket loss; the
+                // control/event/timing channels stay owned by this projection.
+                if !self.screen_fault_logged {
+                    warn!("Recoverable screen transport failure generation={}: {error}", self.screen_generation);
+                    self.screen_fault_logged = true;
+                }
+                Ok(())
+            }
+            Err(error) => Err(AirPlayTransmitterSessionError::StreamDisconnected(StreamType::Screen, error)),
+        }
+    }
+
+    async fn drain_screen_teardown(&mut self) -> Option<RtspResult<()>> {
+        let result = self.screen.drain_teardown().await;
+        if result.as_ref().is_some_and(Result::is_err) { self.screen_setup_uncertain = true; }
+        result
+    }
+
+    fn accepts_screen_teardown(&self, generation: u64) -> bool {
+        generation == self.screen_generation
     }
 }
 
@@ -250,14 +290,18 @@ impl AirPlayTransmitterImpl {
         loop {
             let client = self.streams.client.clone().unwrap();
 
-            while let Some(stream_type) = self.teardown_queue.next().now_or_never().flatten() {
-                debug!("Received from TEARDOWN queue: {stream_type:?}");
-                if let Some(stream) = Self::find_audio_stream(media, stream_type) {
-                    stream.teardown_audio(client.clone(), false);
-                } else if stream_type == StreamType::Screen {
-                    media.screen.teardown_screen(client.clone(), true);
-                } else {
-                    debug!("Unknown stream? {stream_type:?}");
+            while let Some(request) = self.teardown_queue.next().now_or_never().flatten() {
+                debug!("Received from TEARDOWN queue: {request:?}");
+                match request {
+                    TeardownRequest::Audio(stream_type) => {
+                        if let Some(stream) = Self::find_audio_stream(media, stream_type) {
+                            stream.teardown_audio(client.clone(), false);
+                        }
+                    }
+                    TeardownRequest::Screen(generation) if media.accepts_screen_teardown(generation) => {
+                        media.screen.teardown_screen(client.clone().with_timeout(Duration::from_secs(4)), true);
+                    }
+                    TeardownRequest::Screen(_) => {}
                 }
             }
 
@@ -271,7 +315,7 @@ impl AirPlayTransmitterImpl {
                 result?;
                 drained = true;
             }
-            if let Some(result) = media.screen.drain_teardown().await {
+            if let Some(result) = media.drain_screen_teardown().await {
                 result?;
                 drained = true;
             }
@@ -382,7 +426,7 @@ impl AirPlayTransmitterImpl {
         )?;
         let setup = Setup::new(&[desc.into()]);
 
-        let guard = Self::create_guard(stream_type, stream_type, self.teardown_queue_tx.clone());
+        let guard = Self::create_guard(stream_type, TeardownRequest::Audio(stream_type), self.teardown_queue_tx.clone());
 
         info!("Audio setup request to send: {setup:?}");
 
@@ -407,17 +451,21 @@ impl AirPlayTransmitterImpl {
         Ok(guard)
     }
 
-    fn create_guard<T>(stream: T, stream_type: StreamType, teardown_queue: mpsc::UnboundedSender<StreamType>) -> TeardownGuard<T> {
+    fn create_guard<T>(stream: T, request: TeardownRequest, teardown_queue: mpsc::UnboundedSender<TeardownRequest>) -> TeardownGuard<T> {
         TeardownGuard::new(stream, move || {
-            debug!("TeardownGuard dropped at {stream_type:?}");
-            debug!("Adding TEARDOWN to queue: {stream_type:?}");
-            if teardown_queue.unbounded_send(stream_type).is_err() {
-                debug!("Failed to add TEARDOWN to queue: {stream_type:?}");
+            debug!("TeardownGuard dropped at {request:?}");
+            debug!("Adding TEARDOWN to queue: {request:?}");
+            if teardown_queue.unbounded_send(request).is_err() {
+                debug!("Failed to add TEARDOWN to queue: {request:?}");
             }
         })
     }
 
     pub async fn do_setup_video(&mut self, stream_type: StreamType, latency: Duration) -> RtspResult<TeardownGuard<ScreenTransmitProxy>> {
+        if stream_type != StreamType::Screen { return Err(RtspError::ProtocolViolation("not a screen stream")); }
+        if self.media.screen_setup_uncertain {
+            return Err(RtspError::UnexpectedState("Previous screen SETUP outcome unknown; reconnect projection".into()));
+        }
         self.drain_teardown_queue().await?;
 
         loop {
@@ -425,10 +473,10 @@ impl AirPlayTransmitterImpl {
                 StreamState::Unconnected { .. } => break,
                 StreamState::Stream { .. } => {
                     let client = self.streams.client.as_ref().ok_or(RtspError::ProtocolViolation("client missing"))?;
-                    self.media.screen.teardown_screen(client.clone(), true);
+                    self.media.screen.teardown_screen(client.clone().with_timeout(Duration::from_secs(4)), true);
                 }
                 StreamState::Teardown { .. } => {
-                    if let Some(result) = self.media.screen.drain_teardown().await {
+                    if let Some(result) = self.media.drain_screen_teardown().await {
                         result?;
                     }
                 }
@@ -458,10 +506,17 @@ impl AirPlayTransmitterImpl {
 
         let display_uuid = display.uuid.clone();
         let setup = Setup::new(&[StreamDescriptionScreen::new(id, latency, &display_uuid).into()]);
-        let guard = Self::create_guard(sink, stream_type, self.teardown_queue_tx.clone());
+        let generation = self.media.screen_generation.checked_add(1).ok_or(RtspError::UnexpectedState("screen generation exhausted".into()))?;
+        self.media.screen_generation = generation;
+        self.media.screen_fault_logged = false;
+        let guard = Self::create_guard(sink, TeardownRequest::Screen(generation), self.teardown_queue_tx.clone());
 
+        // If the response is lost, the peer may already have accepted this SETUP.
+        // Fence subsequent attempts until a fresh projection, rather than orphaning
+        // a receiver stream by issuing overlapping transactions.
+        self.media.screen_setup_uncertain = true;
         info!("Sending screen SETUP: {setup:?}");
-        let resp = client.setup(setup).await?;
+        let resp = client.with_timeout(Duration::from_secs(4)).setup(setup).await?;
         let resp = resp.streams.first().ok_or(RtspError::ProtocolViolation("invalid SETUP response"))?;
         let StreamDescriptionResponse::Screen(resp) = resp else {
             return Err(RtspError::ProtocolViolation("invalid SETUP response #2"));
@@ -474,6 +529,7 @@ impl AirPlayTransmitterImpl {
         // TODO: await connection and reconcile it with media stream state lifecycle.
         let socket = TcpHelper::connect_timeout(video_ip, Self::TCP_CONN_TIMEOUT_SCREEN, session)?;
         self.media.screen.connect_with_uuid(socket, latency, display_uuid);
+        self.media.screen_setup_uncertain = false;
 
         Ok(guard)
     }
@@ -528,7 +584,7 @@ impl AirPlayTransmitterImpl {
 
         // Only consume one command per reconcile() to ensure fairness
         if self.media.command_pending.is_none()
-            && let Some(cmd) = self.streams.cmd_drain.as_mut().unwrap().pop()
+            && let Some(cmd) = self.streams.cmd_drain.as_mut().and_then(|drain| drain.pop())
         {
             debug!("Saving command for pickup: {cmd:?}");
             self.media.command_pending.replace(cmd);
@@ -543,6 +599,59 @@ impl AirPlayTransmitterImpl {
 mod feedback_tests {
     use super::*;
     use crate::rtsp_frame::{HttpStatus, RtspMethod, RtspQueue, RtspRequest, RtspResponse};
+
+    #[tokio::test]
+    async fn screen_tcp_eof_is_scoped_and_does_not_busy_loop() {
+        use crate::{clock::MediaClockSession, screen::tx::ScreenTransmitSink};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (session, sink) = ScreenTransmitSession::new(
+            AirPlayStreamEncryption::ChaCha { shared_secret: [7; 32] }, 1,
+            Box::new(MediaClockSession::new()), 3, Duration::from_secs(1), Duration::ZERO,
+        );
+        let socket = TcpHelper::connect_timeout(listener.local_addr().unwrap(), Duration::from_secs(1), session).unwrap();
+        let mut terminal = socket.subscribe_status();
+        let mut media = MediaStreams::default();
+        media.screen.connect_with_uuid(socket, Duration::ZERO, "test-display".into());
+        let (peer, _) = listener.accept().await.unwrap();
+        drop(peer);
+        tokio::time::timeout(Duration::from_secs(1), terminal.wait_for(|status| matches!(status, catplay_tokio::TcpState::Eof(_)))).await.unwrap().unwrap();
+        assert!(sink.is_closed());
+        assert!(sink.recoverable_socket_failure());
+        assert!(media.reconcile_screen().await.is_ok());
+        assert!(media.screen_fault_logged);
+        // The previous event can be consumed once. A terminal socket must
+        // not keep waking the still-live control task.
+        assert!(media.screen.sleep().await.is_some());
+        assert!(tokio::time::timeout(Duration::from_millis(30), media.screen.sleep()).await.is_err());
+        assert!(media.reconcile_screen().await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn ambiguous_teardown_timeout_fences_later_setup() {
+        let (queue, mut drain) = RtspQueue::new();
+        let request = queue.request_timeout(RtspRequest::new(RtspMethod::Teardown, "/screen"), Duration::from_millis(5));
+        let sent = drain.drain();
+        assert_eq!(sent.len(), 1);
+        let mut imp = AirPlayTransmitterImpl::new(AirPlayTransmitterBootstrapStreams::default());
+        imp.media.screen = StreamState::Teardown {
+            stream_type: StreamType::Screen,
+            task: super::super::teardown_task::TeardownTask::from_test_future(async move { request.await.map(|_| ()) }),
+        };
+        assert!(matches!(imp.media.drain_screen_teardown().await, Some(Err(RtspError::Timeout))));
+        assert!(matches!(imp.media.screen, StreamState::Unconnected { .. }));
+        assert!(imp.media.screen_setup_uncertain);
+        let result = imp.do_setup_video(StreamType::Screen, Duration::ZERO).await;
+        assert!(matches!(result, Err(RtspError::UnexpectedState(_))));
+        assert!(drain.drain().is_empty());
+    }
+
+    #[test]
+    fn stale_screen_guard_cannot_teardown_new_generation() {
+        let mut streams = MediaStreams::default();
+        streams.screen_generation = 2;
+        assert!(!streams.accepts_screen_teardown(1));
+        assert!(streams.accepts_screen_teardown(2));
+    }
 
     #[test]
     fn feedback_summary_preserves_poll_statistics_and_reports_slow_recovery() {

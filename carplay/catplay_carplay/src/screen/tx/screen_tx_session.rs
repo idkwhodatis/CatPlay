@@ -59,6 +59,24 @@ struct FrameStamp {
     opening: bool,
 }
 
+/// Actual transport evidence sampled on the writer. Neither completion of a
+/// kernel write nor a TCP ACK says that the receiver decoded/displayed video.
+#[derive(Default, Clone, Copy, Debug)]
+pub struct ScreenTransportProgress {
+    pub sampled_at: Option<Instant>,
+    /// Final TCP sample precedes the EOF callback; it is never health evidence.
+    pub terminal: bool,
+    pub serialized_frames: u64,
+    pub kernel_complete_frames: u64,
+    pub kernel_written_bytes: u64,
+    pub acked_frames: Option<u64>,
+    pub tcp_bytes_acked: Option<u64>,
+    pub userspace_pending_bytes: usize,
+    pub tcp_notsent_bytes: Option<u32>,
+    pub last_kernel_idr_pts: Option<Instant>,
+    pub last_acked_idr_pts: Option<Instant>,
+}
+
 /// Frame markers carry only timestamps and serialized byte offsets. A full
 /// frame is kernel-accepted only when TCP writes have crossed its end offset.
 #[derive(Default)]
@@ -70,6 +88,9 @@ struct ScreenWriteProgress {
     last_kernel_frame: Option<FrameStamp>,
     last_kernel_opening: Option<FrameStamp>,
     markers: VecDeque<(u64, FrameStamp)>,
+    ack_markers: VecDeque<(u64, FrameStamp)>,
+    last_acked: Option<FrameStamp>,
+    last_acked_opening: Option<FrameStamp>,
     evicted_markers: u64,
 }
 
@@ -95,10 +116,27 @@ impl ScreenWriteProgress {
 
     fn observe_kernel_written(&mut self, written: u64) {
         while self.markers.front().is_some_and(|(end, _)| *end <= written) {
-            let (_, frame) = self.markers.pop_front().expect("marker checked above");
+            let (offset, frame) = self.markers.pop_front().expect("marker checked above");
             self.last_kernel_frame = Some(frame);
-            if frame.opening {
+            if frame.opening && frame.keyframe {
                 self.last_kernel_opening = Some(frame);
+            }
+            if self.ack_markers.len() == Self::MAX_MARKERS {
+                self.ack_markers.pop_front();
+            }
+            self.ack_markers.push_back((offset, frame));
+        }
+    }
+
+    fn observe_tcp_ack(&mut self, acked: u64) {
+        // Linux counts the SYN sequence position in bytes_acked; subtract
+        // one conservatively, and never treat unavailable metrics as zero.
+        let acked = acked.saturating_sub(1);
+        while self.ack_markers.front().is_some_and(|(end, _)| *end <= acked) {
+            let (_, frame) = self.ack_markers.pop_front().expect("marker checked");
+            self.last_acked = Some(frame);
+            if frame.opening && frame.keyframe {
+                self.last_acked_opening = Some(frame);
             }
         }
     }
@@ -128,6 +166,7 @@ pub struct ScreenTransmitSession {
     /// Set by a config frame, cleared by the video frame that follows it - see
     /// [`ScreenFrame::mark_opening_frame`].
     opening_frame: bool,
+    configured_local_pts: Option<Instant>,
     /// What the next keep-alive reports about the interval it closes.
     frames_since_keepalive: u32,
     bytes_since_keepalive: u64,
@@ -137,6 +176,11 @@ pub struct ScreenTransmitSession {
     notify_frame_added: Notify,
     notify_frame_consumed: Notify,
     write_progress: ScreenWriteProgress,
+    transport: Arc<Mutex<ScreenTransportProgress>>,
+    failure: Arc<Mutex<Option<RtspError>>>,
+    next_diagnostic_log: Instant,
+    diagnostic_log_bytes: u64,
+    diagnostic_log_at: Instant,
 }
 
 impl ScreenTransmitSession {
@@ -177,6 +221,7 @@ impl ScreenTransmitSession {
             last_keepalive: Instant::now(),
             nal_size_len: 4,
             opening_frame: false,
+            configured_local_pts: None,
             frames_since_keepalive: 0,
             bytes_since_keepalive: 0,
             queued_frames_sum: 0,
@@ -186,6 +231,11 @@ impl ScreenTransmitSession {
             notify_frame_added,
             notify_frame_consumed,
             write_progress: ScreenWriteProgress::default(),
+            transport: proxy.shared_progress(),
+            failure: proxy.shared_failure(),
+            next_diagnostic_log: Instant::now() + Duration::from_secs(5),
+            diagnostic_log_bytes: 0,
+            diagnostic_log_at: Instant::now(),
         };
         (me, proxy)
     }
@@ -259,6 +309,7 @@ impl TcpSession for ScreenTransmitSession {
                     self.write_progress.serialized_config_pts = Some(wire_pts);
                     self.nal_size_len = config.avcc.nal_size_len;
                     self.opening_frame = true;
+                    self.configured_local_pts = Some(pts.0);
                 }
                 ScreenTransmitOp::Frame(frame) => {
                     trace!("Serializing video frame pts={:?} keyframe={}", frame.pts, frame.is_known_keyframe());
@@ -267,6 +318,7 @@ impl TcpSession for ScreenTransmitSession {
                     let mut screen_frame = ScreenFrame::video_proxied(frame, self.nal_size_len, self.clock.as_ref())
                         .map_err(|e| RtspError::UnexpectedState(format!("unexpected failure during NAL serialization: {e:?}")))?;
                     let opening = std::mem::take(&mut self.opening_frame);
+                    let configured_idr = opening && self.configured_local_pts.take() == Some(local_pts);
                     if opening {
                         screen_frame.mark_opening_frame();
                     }
@@ -275,7 +327,7 @@ impl TcpSession for ScreenTransmitSession {
                     let wire_pts = screen_frame.header.params[0].as_u64();
                     let start_offset = sink.write_position();
                     sink.write_composite(screen_frame)?;
-                    self.write_progress.serialized(start_offset, sink.write_position(), wire_pts, local_pts, keyframe, opening);
+                    self.write_progress.serialized(start_offset, sink.write_position(), wire_pts, local_pts, keyframe, configured_idr);
                     self.notify_frame_consumed.notify();
                 }
                 _ => {}
@@ -307,12 +359,38 @@ impl TcpSession for ScreenTransmitSession {
     }
 
     fn tcp_write_diagnostics_interval(&self) -> Option<Duration> {
-        Some(Duration::from_secs(5))
+        Some(Duration::from_millis(200))
     }
 
     fn on_tcp_write_diagnostics(&mut self, sample: TcpWriteDiagnostics) {
         self.write_progress.observe_kernel_written(sample.kernel_written_bytes);
         let now = Instant::now();
+        let tcp_bytes_acked = sample.tcp_info.and_then(|tcp| tcp.bytes_acked);
+        if let Some(acked) = tcp_bytes_acked {
+            self.write_progress.observe_tcp_ack(acked);
+        }
+        let progress = &self.write_progress;
+        *self.transport.lock().unwrap() = ScreenTransportProgress {
+            sampled_at: Some(now),
+            terminal: sample.final_sample,
+            serialized_frames: progress.serialized_frames,
+            kernel_complete_frames: progress.last_kernel_frame.map_or(0, |frame| frame.sequence),
+            kernel_written_bytes: sample.kernel_written_bytes,
+            acked_frames: tcp_bytes_acked.map(|_| progress.last_acked.map_or(0, |frame| frame.sequence)),
+            tcp_bytes_acked,
+            userspace_pending_bytes: sample.userspace_pending_bytes,
+            tcp_notsent_bytes: sample.tcp_info.and_then(|tcp| tcp.notsent_bytes),
+            last_kernel_idr_pts: progress.last_kernel_opening.map(|frame| frame.local_pts),
+            last_acked_idr_pts: tcp_bytes_acked.and_then(|_| progress.last_acked_opening.map(|frame| frame.local_pts)),
+        };
+        if !sample.final_sample && now < self.next_diagnostic_log {
+            return;
+        }
+        self.next_diagnostic_log = now + Duration::from_secs(5);
+        let elapsed = now.saturating_duration_since(self.diagnostic_log_at);
+        let delta = sample.kernel_written_bytes.saturating_sub(self.diagnostic_log_bytes);
+        self.diagnostic_log_at = now;
+        self.diagnostic_log_bytes = sample.kernel_written_bytes;
         let (queued_frames, queued_configs) = {
             let ops = self.pending_ops.lock().unwrap();
             (
@@ -331,7 +409,7 @@ impl TcpSession for ScreenTransmitSession {
             "Screen TCP stream_id={} final={} interval_ms={} queued_frames={} queued_configs={} serialized_frames={} serialized_video_wire_bytes={} kernel_complete_frames={} userspace_pending_bytes={} kernel_written_total={} kernel_written_delta={} last_kernel_write_age_ms={:?} tcp_info_len={:?} tcp_rtt_us={:?} tcp_unacked_segments={:?} tcp_retransmits_total={:?} tcp_bytes_acked={:?} tcp_notsent_bytes={:?} tcp_peer_window_bytes={:?} clock_now_wire_pts={} last_serialized_wire_pts={:?} last_config_wire_pts={:?} last_kernel_frame_wire_pts={:?} last_kernel_frame_wire_bytes={:?} last_kernel_frame_pts_lead_ms_at_sample={:?} last_kernel_frame_keyframe={:?} last_kernel_opening_wire_pts={:?} evicted_frame_markers={} timing_requests={:?} timing_replies_kernel_accepted={:?} last_timing_request_age_ms={:?} last_timing_reply_age_ms={:?}",
             self.stream_connection_id,
             sample.final_sample,
-            sample.interval.as_millis(),
+            elapsed.as_millis(),
             queued_frames,
             queued_configs,
             progress.serialized_frames,
@@ -339,7 +417,7 @@ impl TcpSession for ScreenTransmitSession {
             last.map_or(0, |frame| frame.sequence),
             sample.userspace_pending_bytes,
             sample.kernel_written_bytes,
-            sample.kernel_written_delta,
+            delta,
             sample.last_kernel_write_age.map(|age| age.as_millis()),
             sample.tcp_info.map(|tcp| tcp.returned_len),
             sample.tcp_info.and_then(|tcp| tcp.rtt_us),
@@ -366,6 +444,7 @@ impl TcpSession for ScreenTransmitSession {
 
     async fn on_eof(&mut self, status: Option<RtspError>) {
         warn!("Observed EOF on screen socket! {status:?}");
+        *self.failure.lock().unwrap() = Some(status.unwrap_or(RtspError::Closed));
         self.close();
     }
 
@@ -436,6 +515,23 @@ mod tests {
         assert_eq!(progress.serialized_video_wire_bytes, 2800);
         assert_eq!(progress.last_kernel_opening.unwrap().wire_pts, 123);
         assert!(progress.markers.is_empty());
+    }
+
+    #[test]
+    fn configured_idr_requires_complete_kernel_write_and_ack_past_full_wire_end() {
+        let pts = Instant::now();
+        let mut progress = ScreenWriteProgress::default();
+        // Includes prior config, packet headers and framing bytes in the absolute end offset.
+        progress.serialized(Some(300), Some(1300), 123, pts, true, true);
+        progress.observe_kernel_written(1299);
+        progress.observe_tcp_ack(1301);
+        assert!(progress.last_acked_opening.is_none());
+        progress.observe_kernel_written(1300);
+        assert_eq!(progress.last_kernel_opening.unwrap().local_pts, pts);
+        progress.observe_tcp_ack(1300); // includes SYN; one data byte remains
+        assert!(progress.last_acked_opening.is_none());
+        progress.observe_tcp_ack(1301);
+        assert_eq!(progress.last_acked_opening.unwrap().local_pts, pts);
     }
 
     #[test]

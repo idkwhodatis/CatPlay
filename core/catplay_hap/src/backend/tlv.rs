@@ -51,6 +51,28 @@ pub fn decode(tlv: &[u8]) -> TlvContainer {
     hm
 }
 
+/// Strict decoder for single-message authentication exchanges. Every byte must
+/// belong to a complete TLV; repeated types are only allowed as contiguous
+/// continuations of a full 255-byte fragment.
+pub(crate) fn decode_strict(mut body: &[u8]) -> Result<TlvContainer, Error> {
+    let mut decoded = TlvContainer::new();
+    let mut previous = None;
+    while !body.is_empty() {
+        let [kind, len, remainder @ ..] = body else {
+            return Err(Error::Unknown);
+        };
+        let len = *len as usize;
+        let (chunk, rest) = remainder.split_at_checked(len).ok_or(Error::Unknown)?;
+        if decoded.contains_key(kind) && previous != Some((*kind, 255)) {
+            return Err(Error::Unknown);
+        }
+        decoded.entry(*kind).or_default().extend_from_slice(chunk);
+        previous = Some((*kind, len));
+        body = rest;
+    }
+    Ok(decoded)
+}
+
 pub type TlvContainer = BTreeMap<u8, Vec<u8>>;
 
 /// `Encodable` is implemented by types that can be encoded to a to a `Vec<u8>` of concatenated
@@ -318,4 +340,19 @@ fn test_decode_handles_truncated_data() {
     let decoded = decode(&bad_data);
     // Should not panic; should decode nothing
     assert!(decoded.is_empty());
+}
+
+#[test]
+fn strict_decode_requires_full_consumption_and_valid_fragments() {
+    let value = vec![42; 600];
+    assert_eq!(decode_strict(&encode(vec![(5, value.clone())])).unwrap().get(&5), Some(&value));
+    for malformed in [
+        &[6, 1, 4, 7, 1][..],
+        &[6, 1, 4, 7],
+        &[6, 1, 4, 6, 0],
+        &[7, 1, 2, 7, 0],
+        &[5, 1, 42, 5, 1, 42],
+    ] {
+        assert_eq!(decode_strict(malformed), Err(Error::Unknown));
+    }
 }

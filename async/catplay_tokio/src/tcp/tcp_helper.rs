@@ -24,6 +24,9 @@ pub struct TcpHelper<F: TcpSession> {
 }
 
 impl<F: TcpSession> TcpHelper<F> {
+    /// Observe terminal transport status without taking the stream owner borrow.
+    pub fn subscribe_status(&self) -> watch::Receiver<TcpState<F::Error>> { self.status.clone() }
+
     /// Start connecting in background to remote.
     pub fn with_bootstrap(bootstrap: TcpBootstrap, session: F) -> Result<Self, F::Error> {
         let token = CancellationToken::new();

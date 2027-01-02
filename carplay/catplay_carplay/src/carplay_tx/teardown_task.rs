@@ -37,6 +37,11 @@ pub(super) struct TeardownTask {
 }
 
 impl TeardownTask {
+    #[cfg(test)]
+    pub(super) fn from_test_future(future: impl Future<Output = RtspResult<()>> + Send + 'static) -> Self {
+        Self { _stream_type: StreamType::Screen, task: LazyAsync::new(move || future), completed: None }
+    }
+
     pub fn audio(client: AirPlayRtspClient, latency: Duration, rtp: RtpReceiver, stream_type: StreamType, immediate: bool) -> Self {
         let task = Self::run(client, latency, stream_type, TeardownPendingStream::Audio(rtp), immediate);
         Self {

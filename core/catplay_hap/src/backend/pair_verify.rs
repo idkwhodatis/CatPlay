@@ -85,8 +85,42 @@ impl PairVerify {
         vec![Value::PublicKey(pubkey), Value::State(StepNumber::StartReq as u8)].encode()
     }
 
+    fn controller_reply(&self, body: &[u8]) -> Result<(TlvContainer, Option<tlv::Error>), tlv::Error> {
+        let expected = match self {
+            PairVerify::StartController { .. } => StepNumber::StartRes as u8,
+            PairVerify::Verify { .. } => StepNumber::FinishRes as u8,
+            _ => return Err(tlv::Error::Unknown),
+        };
+        let decoded = tlv::decode_strict(body)?;
+        if decoded.get(&(Type::State as u8)).map(Vec::as_slice) != Some(&[expected]) {
+            return Err(tlv::Error::Unknown);
+        }
+        let remote_error = match decoded.get(&(Type::Error as u8)).map(Vec::as_slice) {
+            None => None,
+            Some([code]) => Some(tlv::Error::decode(*code).ok_or(tlv::Error::Unknown)?),
+            Some(_) => return Err(tlv::Error::Unknown),
+        };
+        Ok((decoded, remote_error))
+    }
+
+    /// Validate the complete controller reply before interpreting a remote
+    /// authentication failure as a reason to retry pairing.
+    pub fn controller_reply_error(&self, body: &[u8]) -> Result<Option<tlv::Error>, tlv::Error> {
+        self.controller_reply(body).map(|(_, error)| error)
+    }
+
     pub fn handle(self, homekit: &dyn HomekitStorage, body: &[u8]) -> Result<(Self, Vec<u8>), (tlv::Error, Vec<u8>)> {
-        let decoded = tlv::decode(body);
+        let decoded = if matches!(&self, PairVerify::StartController { .. } | PairVerify::Verify { .. }) {
+            match self.controller_reply(body) {
+                Ok((decoded, None)) => decoded,
+                Ok((_, Some(code))) | Err(code) => {
+                    let err = tlv::ErrorContainer::new(StepNumber::Unknown as u8, code);
+                    return Err((code, err.encode()));
+                }
+            }
+        } else {
+            tlv::decode(body)
+        };
         let Some(_state) = decoded.get(&(Type::State as u8)).and_then(|d| d.first()).cloned() else {
             let err = tlv::ErrorContainer::new(StepNumber::Unknown as u8, tlv::Error::Unknown);
             return Err((tlv::Error::Unknown, err.encode()));
@@ -236,19 +270,22 @@ impl PairVerify {
 
         let controller_id = homekit.device_id().to_string();
 
-        let shared_secret = x25519_agree_ephermal(a, &b_pub).map_err(|_| tlv::Error::Authentication)?;
+        let shared_secret = x25519_agree_ephermal(a, &b_pub).map_err(|_| tlv::Error::Unknown)?;
         let session_key = hkdf_extract_and_expand(b"Pair-Verify-Encrypt-Salt", &shared_secret, b"Pair-Verify-Encrypt-Info")?;
 
         let nonce = Self::cipher_nonce(b"PV-Msg02");
         let mut cipher = HomeKitCipher::new(session_key);
 
-        let decrypted = cipher.decrypt(&mut encrypted, &[], nonce).map_err(|_| tlv::Error::Authentication)?;
+        let decrypted = cipher.decrypt(&mut encrypted, &[], nonce).map_err(|_| tlv::Error::Unknown)?;
 
-        let sub_tlv = tlv::decode(decrypted);
+        let sub_tlv = tlv::decode_strict(decrypted)?;
 
         let accessory_id = sub_tlv.get(&(Type::Identifier as u8)).ok_or(tlv::Error::Unknown)?;
         let accessory_signature = sub_tlv.get(&(Type::Signature as u8)).ok_or(tlv::Error::Unknown)?;
 
+        if accessory_signature.len() != 64 {
+            return Err(tlv::Error::Unknown);
+        }
         let accessory_info = [b_pub.as_ref(), accessory_id, a_pub.as_ref()].concat();
         let accessory_uuid = Uuid::parse_str(str::from_utf8(accessory_id)?)?;
         let accessory_pubkey = homekit.find_paired_by_id(&accessory_uuid).ok_or(tlv::Error::Authentication)?;

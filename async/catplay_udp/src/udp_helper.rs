@@ -32,6 +32,9 @@ impl<const DATAGRAM_SIZE: usize, const PAD: usize, F: UdpSession> EventReconcile
 
 #[allow(unused)]
 impl<const DATAGRAM_SIZE: usize, const PAD: usize, F: UdpSession> UdpHelper<DATAGRAM_SIZE, PAD, F> {
+    /// Observe terminal transport status without taking the stream owner borrow.
+    pub fn subscribe_status(&self) -> tokio::sync::watch::Receiver<Result<(), Option<F::Error>>> { self.inner.eof_reason.subscribe() }
+
     /// Waits for session to achieve `Eof` status or returns immediately if already `Eof`.
     ///
     /// **After Eof status, the session should be dropped to avoid busy-looping on [Self::wait].**

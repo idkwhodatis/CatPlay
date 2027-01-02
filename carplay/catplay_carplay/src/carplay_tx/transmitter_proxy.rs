@@ -1,3 +1,4 @@
+use catplay_tokio::TcpState;
 use catplay_util::{AbortOnDropHandle, EventReconciler, event_select};
 use catplay_util::{mpsc, oneshot};
 use futures::future::BoxFuture;
@@ -16,7 +17,7 @@ use crate::{
         AirPlayTransmitterSessionError, TeardownGuard,
     },
     clock::{MediaClockBox, MediaClockProxy},
-    events::CommandPending,
+    events::{CommandPending, CommandQueueDrain},
     modes::AirPlayModeState,
     msg::{AudioFormat, AudioType, Command, InfoMessageResponse, StreamType},
     rtsp_frame::{RtspError, RtspFuture, RtspResult},
@@ -77,6 +78,10 @@ impl AirPlayTransmitterProxy {
         cmd_queue: mpsc::UnboundedSender<CommandPending>,
         closed: watch::Sender<Option<AirPlayTransmitterSessionError>>,
     ) {
+        // CommandQueue is fed by its own TCP task. Detach its drain from
+        // the mutable media state so a SETUP/TEARDOWN RTSP wait cannot
+        // prevent the peer's inbound command (and its ACK) from progressing.
+        let mut commands = imp.raw_streams().cmd_drain.take();
         loop {
             if let Err(err) = imp.reconcile().await {
                 error!("Transmitter error: {err:?}");
@@ -86,25 +91,85 @@ impl AirPlayTransmitterProxy {
 
             if let Some(cb) = task_queue.take() {
                 debug!("Received queued task");
+                let streams = imp.raw_streams();
+                let rtsp = streams.rtsp.as_ref().map(|s| s.subscribe_status());
+                let events = streams.events.as_ref().map(|s| s.subscribe_status());
+                let timing = streams.timing.as_ref().map(|s| s.subscribe_status());
+                let keep_alive = streams.keep_alive.as_ref().map(|s| s.subscribe_status());
                 let fut = (cb)(&mut imp);
-                let _ = fut.await;
+                tokio::select! {
+                    biased;
+                    err = wait_tcp_failure(rtsp) => { closed.send_replace(Some(AirPlayTransmitterSessionError::Disconnected(err))); return; }
+                    err = wait_tcp_failure(events) => { closed.send_replace(Some(AirPlayTransmitterSessionError::EventsDisconnected(err))); return; }
+                    err = wait_udp_failure(timing) => { closed.send_replace(Some(AirPlayTransmitterSessionError::TimingDisconnected(err))); return; }
+                    err = wait_udp_failure(keep_alive) => { closed.send_replace(Some(AirPlayTransmitterSessionError::KeepAliveDisconnected(err))); return; }
+                    _ = drive_with_commands(fut, &mut commands, &cmd_queue) => {}
+                }
                 debug!("Finished queued task");
             }
 
-            if let Some(cmd) = imp.pop_command() {
-                debug!("Command observed");
-                if cmd_queue.unbounded_send(cmd).is_err() {
-                    debug!("cmd_queue failed send");
-                }
+            if let Some(cmd) = commands.as_ref().and_then(CommandQueueDrain::pop) {
+                let _ = cmd_queue.unbounded_send(cmd);
+                // There may be another command. Do not wait for a fresh
+                // notification after consuming one already-buffered command.
+                continue;
             }
 
-            event_select!(task_queue, imp);
+            event_select!(task_queue, imp, commands);
             debug!("... wake up");
         }
     }
 
     fn schedule(&self, cb: impl 'static + Send + for<'a> FnOnce(&'a mut AirPlayTransmitterImpl) -> BoxFuture<'a, ()>) -> Result<(), ()> {
         self.task_queue.unbounded_send(Box::new(cb)).map_err(|_| ())
+    }
+}
+
+async fn wait_tcp_failure(status: Option<watch::Receiver<TcpState<RtspError>>>) -> RtspError {
+    let Some(mut status) = status else { return std::future::pending().await; };
+    match status.wait_for(|state| matches!(state, TcpState::ConnectFailed(_) | TcpState::Eof(_))).await {
+        Ok(state) => match &*state {
+            TcpState::ConnectFailed(err) => err.clone(),
+            TcpState::Eof(err) => err.clone().into(),
+            _ => RtspError::Closed,
+        },
+        Err(_) => RtspError::Closed,
+    }
+}
+
+async fn wait_udp_failure(status: Option<watch::Receiver<Result<(), Option<RtspError>>>>) -> RtspError {
+    let Some(mut status) = status else { return std::future::pending().await; };
+    match status.wait_for(Result::is_err).await {
+        Ok(state) => state.clone().err().flatten().into(),
+        Err(_) => RtspError::Closed,
+    }
+}
+
+/// Independently poll a bounded media transaction and the command drain.
+/// No command ACK may depend on the media-side mutable borrow being released.
+async fn drive_with_commands<T>(
+    transaction: impl Future<Output = T>,
+    commands: &mut Option<CommandQueueDrain>,
+    queue: &mpsc::UnboundedSender<CommandPending>,
+) -> T {
+    tokio::pin!(transaction);
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut transaction => return result,
+            _ = async {
+                match commands.as_mut() {
+                    Some(drain) => {
+                        if let Some(cmd) = drain.pop() {
+                            let _ = queue.unbounded_send(cmd);
+                        } else {
+                            drain.wait().await;
+                        }
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
+        }
     }
 }
 
@@ -116,13 +181,14 @@ impl AirPlayTransmitter for AirPlayTransmitterProxy {
     async fn closed(&self) -> AirPlayTransmitterSessionError {
         let mut closed = self.closed.subscribe();
 
-        while closed.changed().await.is_ok() {
+        loop {
             if let Some(err) = closed.borrow().clone() {
-                return err.clone();
+                return err;
+            }
+            if closed.changed().await.is_err() {
+                return AirPlayTransmitterSessionError::Disconnected(RtspError::Closed);
             }
         }
-
-        AirPlayTransmitterSessionError::Disconnected(RtspError::Closed)
     }
 
     async fn shutdown(&self) {
@@ -223,5 +289,52 @@ impl AirPlayTransmitter for AirPlayTransmitterProxy {
             Err(_) => Err(RtspError::Closed),
             Ok(v) => v,
         }
+    }
+}
+
+#[cfg(test)]
+mod transport_recovery_tests {
+    use super::*;
+    use crate::{events::CommandQueue, msg::CommandForceKeyFrame, rtsp_frame::{HttpStatus, RtspMethod, RtspQueue, RtspRequest, RtspResponse}};
+    use futures::StreamExt;
+
+    #[tokio::test]
+    async fn pending_rtsp_setup_allows_peer_command_ack_before_response() {
+        let (rtsp, mut rtsp_drain) = RtspQueue::new();
+        let (peer_events, event_drain) = CommandQueue::new();
+        let (out, mut incoming) = mpsc::unbounded::<CommandPending>();
+        let mut drain = Some(event_drain);
+        let request = rtsp.request_timeout(RtspRequest::new(RtspMethod::Setup, "/stream"), Duration::from_secs(1));
+        let pending = rtsp_drain.drain();
+        assert_eq!(pending.len(), 1);
+        let cseq = pending[0].cseq;
+        let peer = async {
+            // Fake accessory waits for its event ACK before replying to SETUP.
+            let response = peer_events.run(Command::ForceKeyFrame(CommandForceKeyFrame {})).await.unwrap().unwrap();
+            assert_eq!(response.status, HttpStatus::Ok);
+            rtsp_drain.feed(RtspResponse::new(cseq, HttpStatus::Ok));
+        };
+        let consumer = async {
+            let mut command = incoming.next().await.unwrap();
+            assert!(matches!(command.command(), Command::ForceKeyFrame(_)));
+            command.respond_ok();
+        };
+        let (response, _, _) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(drive_with_commands(request, &mut drain, &out), peer, consumer)
+        }).await.unwrap();
+        assert_eq!(response.unwrap().status, HttpStatus::Ok);
+    }
+
+    #[tokio::test]
+    async fn fatal_control_event_and_timing_watchers_do_not_wait_for_transaction() {
+        for initial in [TcpState::Connected, TcpState::Unwritable] {
+            let (tx, rx) = watch::channel(initial);
+            tx.send_replace(TcpState::Eof(None));
+            let result = tokio::time::timeout(Duration::from_millis(100), wait_tcp_failure(Some(rx))).await.unwrap();
+            assert!(matches!(result, RtspError::Closed));
+        }
+        let (tx, rx) = watch::channel(Ok(()));
+        let _ = tx.send_replace(Err(None));
+        assert!(matches!(tokio::time::timeout(Duration::from_millis(100), wait_udp_failure(Some(rx))).await.unwrap(), RtspError::Closed));
     }
 }
